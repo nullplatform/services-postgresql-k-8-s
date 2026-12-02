@@ -12,6 +12,11 @@
  * run-query still runs inside READ ONLY, so a read that writes anyway (a function with side
  * effects) is refused by the database and then treated as destructive. A write that calls such a
  * function is the known gap: words cannot tell what a function does.
+ *
+ * READ ONLY does not stop everything that is not a write, though. A call to one of PostgreSQL's
+ * functions that act on the server or on other sessions (SERVER_FUNCTIONS) is destructive whatever
+ * the verb: `SELECT pg_terminate_backend(pid)` closes the application's own connections, since the
+ * worker connects as the link's user, and PostgreSQL lets a role signal its own backends.
  */
 export type StatementKind = "read" | "write" | "destructive";
 
@@ -31,6 +36,24 @@ const WRITE_VERBS = new Set(["INSERT", "CREATE"]);
 const DESTRUCTIVE_WORDS = new Set(["UPDATE", "DELETE", "DROP", "TRUNCATE", "ALTER", "GRANT", "REVOKE", "MERGE", "REPLACE"]);
 /** What a CREATE may make and still only add: a function, trigger, rule or role can change everything after it. */
 const CREATE_OBJECTS = new Set(["TABLE", "INDEX", "VIEW", "SCHEMA", "SEQUENCE", "TYPE", "UNIQUE", "TEMP", "TEMPORARY", "UNLOGGED", "MATERIALIZED"]);
+/**
+ * PostgreSQL's functions that READ ONLY lets run and that do more than read data: they signal or end
+ * other sessions, take advisory locks the application waits on, change settings, emit
+ * notifications, reach another server or the server's own files, reset statistics, touch
+ * replication and backups, or run SQL given as a string, where this lexer cannot see it.
+ */
+const SERVER_FUNCTIONS = new Set([
+  "PG_CANCEL_BACKEND", "PG_TERMINATE_BACKEND", "PG_RELOAD_CONF", "PG_ROTATE_LOGFILE", "PG_LOG_BACKEND_MEMORY_CONTEXTS",
+  "PG_PROMOTE", "PG_SWITCH_WAL", "PG_NOTIFY", "SET_CONFIG", "PG_STAT_FILE", "LOREAD", "LOWRITE",
+  "PG_IMPORT_SYSTEM_COLLATIONS", "PG_STAT_STATEMENTS_RESET", "PG_START_BACKUP", "PG_STOP_BACKUP",
+  "QUERY_TO_XML", "QUERY_TO_XMLSCHEMA", "QUERY_TO_XML_AND_XMLSCHEMA", "CURSOR_TO_XML", "CURSOR_TO_XMLSCHEMA", "TS_STAT",
+]);
+/** The families of SERVER_FUNCTIONS, by the start of their names (`pg_advisory_lock`, `dblink_exec`, `lo_import`, `pg_read_file`, ...). */
+const SERVER_FUNCTION_PREFIXES = [
+  "PG_ADVISORY_", "PG_TRY_ADVISORY_", "DBLINK", "LO_", "PG_READ_", "PG_LS_", "PG_FILE_", "PG_STAT_RESET",
+  "PG_CREATE_", "PG_DROP_REPLICATION_SLOT", "PG_REPLICATION_ORIGIN_", "PG_LOGICAL_", "PG_COPY_", "PG_BACKUP_", "PG_WAL_REPLAY_",
+];
+const isServerFunction = (name: string) => SERVER_FUNCTIONS.has(name) || SERVER_FUNCTION_PREFIXES.some((prefix) => name.startsWith(prefix));
 
 /**
  * What PostgreSQL's lexer (`scan.l`) reads as part of an identifier: ASCII letters and `_`, and
@@ -61,6 +84,34 @@ function continuation(sql: string, from: number): number {
   }
 }
 
+/**
+ * Where the code goes on after `from`: past white space and comments, which PostgreSQL allows
+ * between a function's name and its `(` (`pg_terminate_backend /* x *\/ (1)`).
+ */
+function nextCode(sql: string, from: number): number {
+  let j = from;
+  while (j < sql.length) {
+    const c = sql[j];
+    if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f" || c === "\v") j++;
+    else if (c === "-" && sql[j + 1] === "-") {
+      while (j < sql.length && sql[j] !== "\n" && sql[j] !== "\r") j++;
+    } else if (c === "/" && sql[j + 1] === "*") {
+      let depth = 1;
+      j += 2;
+      while (j < sql.length && depth > 0) {
+        if (sql[j] === "/" && sql[j + 1] === "*") {
+          depth++;
+          j += 2;
+        } else if (sql[j] === "*" && sql[j + 1] === "/") {
+          depth--;
+          j += 2;
+        } else j++;
+      }
+    } else break;
+  }
+  return j;
+}
+
 /** The `$tag$` that opens a dollar quote at `i` (`$$` included), or null. */
 function dollarTag(sql: string, i: number): string | null {
   if (sql[i] !== "$") return null;
@@ -72,6 +123,11 @@ function dollarTag(sql: string, i: number): string | null {
 export interface Lexed {
   /** The statement's words, upper case. */
   words: string[];
+  /**
+   * The names called as functions: each identifier right before a `(`, upper case, the quoted ones
+   * (`"pg_terminate_backend"(1)`) included, which `words` leaves out so a column named "delete" stays a value.
+   */
+  calls: string[];
   /** Why the text could not be read with certainty (an unterminated quote or comment, a NUL), or null. */
   unclear: string | null;
 }
@@ -88,8 +144,9 @@ export interface Lexed {
  */
 export function lex(sql: string): Lexed {
   const words: string[] = [];
+  const calls: string[] = [];
   const n = sql.length;
-  const unclear = (why: string): Lexed => ({ words, unclear: why });
+  const unclear = (why: string): Lexed => ({ words, calls, unclear: why });
   /** Past the quote that closes a literal opened before `from`, or -1 when nothing closes it. */
   const closeQuote = (from: number, quote: "'" | '"', backslashes: boolean): number => {
     let j = from;
@@ -133,8 +190,12 @@ export function lex(sql: string): Lexed {
       if (end === -1) return unclear("an unterminated string");
       i = end;
     } else if (c === '"') {
+      // U&"…" spells an identifier with escapes (and UESCAPE can change the escape character): it could
+      // name any function, so it is not read.
+      if (sql[i - 1] === "&" && (sql[i - 2] === "U" || sql[i - 2] === "u")) return unclear("a Unicode-escaped identifier");
       const end = closeQuote(i + 1, '"', false);
       if (end === -1) return unclear("an unterminated quoted identifier");
+      if (sql[nextCode(sql, end)] === "(") calls.push(upper(sql.slice(i + 1, end - 1).replace(/""/g, '"')));
       i = end;
     } else if (c === "$" && dollarTag(sql, i)) {
       // Not after an identifier (`a$b$` is one identifier), which the branch below reads whole.
@@ -145,24 +206,31 @@ export function lex(sql: string): Lexed {
     } else if (identStart(c)) {
       const start = i;
       while (i < n && identPart(sql[i])) i++;
-      words.push(upper(sql.slice(start, i)));
+      const word = upper(sql.slice(start, i));
+      words.push(word);
+      if (sql[nextCode(sql, i)] === "(") calls.push(word);
     } else {
       i++;
     }
   }
-  return { words, unclear: null };
+  return { words, calls, unclear: null };
 }
 
 /** The statement's words, upper case (see lex). */
 export const wordsOf = (sql: string): string[] => lex(sql).words;
 
 export function classify(sql: string): Classification {
-  const { words, unclear } = lex(sql);
+  const { words, calls, unclear } = lex(sql);
   const verb = words[0] ?? null;
   // Fails closed: text the lexer could not place may hide a word that changes data.
   if (unclear) return { kind: "destructive", verb, reasons: [`${unclear}, so the statement could not be read with certainty`] };
   if (verb === null) return { kind: "read", verb, reasons: [] };
-  const reasons = [...new Set(words.filter((word) => DESTRUCTIVE_WORDS.has(word)))];
+  const reasons = [
+    ...new Set([
+      ...words.filter((word) => DESTRUCTIVE_WORDS.has(word)),
+      ...calls.filter(isServerFunction).map((name) => `${name.toLowerCase()}()`),
+    ]),
+  ];
   if (reasons.length) return { kind: "destructive", verb, reasons };
   if (READ_VERBS.has(verb)) return { kind: "read", verb, reasons: [] };
   if (verb === "CREATE") {

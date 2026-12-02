@@ -117,7 +117,7 @@ async function checkPermission(platform: Platform, linkId: string, { link, slug,
 const writeRefused = (kind: "write" | "destructive", verb: string | null, reasons: string[]) =>
   kind === "write"
     ? new QueryError(`this statement writes (${verb}): run it as the link's run-statement action with kind "write"`, 409, "WRITE_STATEMENT")
-    : new QueryError(`this statement changes or removes data (${reasons.join(", ") || verb}): run it as the link's run-statement action with kind "destructive"`, 409, "DESTRUCTIVE_STATEMENT");
+    : new QueryError(`this statement changes or removes data, or acts on the server (${reasons.join(", ") || verb}): run it as the link's run-statement action with kind "destructive"`, 409, "DESTRUCTIVE_STATEMENT");
 
 async function runOnDatabase(database: Database, { slug, parameters }: Verified, connection: DatabaseConnection): Promise<unknown> {
   if (slug === "describe-database") return database.describe(connection);

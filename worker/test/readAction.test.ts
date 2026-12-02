@@ -256,6 +256,8 @@ describe("read actions: refused or failed after the claim", () => {
       ["insert into tasks (title) values ('x')", "WRITE_STATEMENT"],
       ["delete from tasks", "DESTRUCTIVE_STATEMENT"],
       ["drop table tasks", "DESTRUCTIVE_STATEMENT"],
+      // Not a write, but it ends the application's connections: never run as a read (S1).
+      ["select pg_terminate_backend(pid) from pg_stat_activity", "DESTRUCTIVE_STATEMENT"],
     ];
     for (const [sql, code] of cases) {
       const { handler, payload, stored, ran, open } = setup({}, {});

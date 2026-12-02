@@ -87,7 +87,7 @@ async function verify(platform: Platform, linkId: string, actionId: string): Pro
   const found = classify(sql);
   // Declaring more than the statement does is allowed (stricter rules apply); declaring less is not.
   if (found.kind === "destructive" && kind !== "destructive") {
-    throw new CommandError(`the statement changes or removes data (${found.reasons.join(", ")}) but the action declares kind "${kind}"`, 400, "KIND_MISMATCH");
+    throw new CommandError(`the statement changes or removes data, or acts on the server (${found.reasons.join(", ")}) but the action declares kind "${kind}"`, 400, "KIND_MISMATCH");
   }
   // Nobody to ask the permissions for: refused, like a request with no user.
   if (typeof action.created_by !== "string" || !action.created_by) throw new CommandError(`action ${actionId} names no user who created it`, 403, "STATEMENT_ACCESS_DENIED");

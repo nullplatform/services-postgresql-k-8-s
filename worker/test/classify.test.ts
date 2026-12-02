@@ -77,6 +77,52 @@ describe("classify", () => {
     expect(classify("select $ñ$ drop table tasks $ñ$, U&'d\\0065lete', E'a'\n'b'").kind).toBe("read");
   });
 
+  // S1 (review 2026-12-02): READ ONLY let `select pg_terminate_backend(pid)` close the application's
+  // connections, since the worker connects as the link's user and a role may end its own backends.
+  test.each([
+    ["select pg_terminate_backend(pid) from pg_stat_activity where usename = current_user", "pg_terminate_backend()"],
+    ["select pg_catalog.pg_cancel_backend(123)", "pg_cancel_backend()"],
+    ['select "pg_terminate_backend"(123)', "pg_terminate_backend()"],
+    ["select pg_terminate_backend /* a comment */ (123)", "pg_terminate_backend()"],
+    ["select pg_terminate_backend\n  -- a line comment\n  (123)", "pg_terminate_backend()"],
+    ["SELECT PG_TERMINATE_BACKEND(123)", "pg_terminate_backend()"],
+    ["explain analyze select pg_terminate_backend(123)", "pg_terminate_backend()"],
+    ["select * from pg_stat_activity, lateral pg_terminate_backend(pid) as killed", "pg_terminate_backend()"],
+    ["select pg_advisory_lock(42)", "pg_advisory_lock()"],
+    ["select pg_try_advisory_xact_lock(42)", "pg_try_advisory_xact_lock()"],
+    ["select set_config('statement_timeout', '0', false)", "set_config()"],
+    ["select pg_notify('jobs', 'run')", "pg_notify()"],
+    ["select * from dblink('host=evil', 'select 1') as t(x int)", "dblink()"],
+    ["select lo_import('/etc/passwd')", "lo_import()"],
+    ["select pg_read_file('postgresql.conf')", "pg_read_file()"],
+    ["select pg_ls_dir('.')", "pg_ls_dir()"],
+    ["select pg_stat_reset()", "pg_stat_reset()"],
+    ["select pg_reload_conf()", "pg_reload_conf()"],
+    // SQL given as a string runs where the lexer cannot see it.
+    ["select query_to_xml('select pg_terminate_backend(1)', true, true, '')", "query_to_xml()"],
+    ["select * from ts_stat('select to_tsvector(body) from notes')", "ts_stat()"],
+  ])("a call that acts on the server or other sessions is destructive: %s", (sql, reason) => {
+    expect(classify(sql)).toMatchObject({ kind: "destructive", reasons: expect.arrayContaining([reason]) });
+  });
+
+  test("a server function's name that is not called stays a read", () => {
+    expect(classify("select pg_terminate_backend from audit_log").kind).toBe("read");
+    expect(classify("select 'pg_terminate_backend(1)' as text").kind).toBe("read");
+    expect(classify("select lo_status, pg_read_count from jobs where dblink = 'x'").kind).toBe("read");
+    expect(classify('select "pg_terminate_backend" from audit_log').kind).toBe("read");
+    expect(classify("select now(), count(*), current_setting('search_path') from tasks").kind).toBe("read");
+  });
+
+  test("a Unicode-escaped identifier could name any function, so it fails closed", () => {
+    expect(classify('select U&"\\0070g_terminate_backend"(1)')).toEqual({
+      kind: "destructive",
+      verb: "SELECT",
+      reasons: ["a Unicode-escaped identifier, so the statement could not be read with certainty"],
+    });
+    // A U& string is still a value.
+    expect(classify("select U&'d\\0065lete'").kind).toBe("read");
+  });
+
   test.each([
     ["select 'abc", "an unterminated string"],
     ["select E'abc\\'", "an unterminated string"],

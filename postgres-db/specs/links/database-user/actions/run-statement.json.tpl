@@ -44,7 +44,7 @@
             "write",
             "destructive"
           ],
-          "description": "write: only adds (INSERT, CREATE TABLE\u2026). destructive: changes or removes data (UPDATE, DELETE, DROP, TRUNCATE, ALTER\u2026). The worker checks it against the statement and refuses one that does not match, so an approval rule can rely on it."
+          "description": "write: only adds (INSERT, CREATE TABLE\u2026). destructive: changes or removes data (UPDATE, DELETE, DROP, TRUNCATE, ALTER\u2026), or acts on the server or other sessions (pg_terminate_backend, advisory locks, dblink\u2026). The worker checks it against the statement and refuses one that does not match, so an approval rule can rely on it."
         }
       },
       "additionalProperties": false
