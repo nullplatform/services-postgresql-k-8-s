@@ -1,0 +1,340 @@
+# sql-browser worker: the query explorer
+
+One process, on [`@nullplatform/plugin`](https://www.npmjs.com/package/@nullplatform/plugin) 0.4.0, that lets the
+dashboard's query explorer run SQL against the PostgreSQL database behind a service link. **Every operation is a link
+action** of that link (a custom action of the link specification, `database-user` of `postgres-db`): the plugin creates
+it, service-api notifies the agent, the agent hands it to this worker, and the worker reports on the action itself. No
+catalog specification, entity or execution is involved. It follows the S3 browser worker of nullplatform/services-s-3
+(`worker/`): the same link action flow and the same sealed results.
+
+It answers two routes and nothing else:
+
+| Route ([`src/plugin.ts`](src/plugin.ts)) | Takes | Does |
+|---|---|---|
+| `read-action` ([`src/readAction.ts`](src/readAction.ts)) | a link action whose `specification.slug` is `describe-database` or `run-query`, with an `id` and a `link.id` | reads the database READ ONLY and stores the answer on the action, **sealed** to the requester |
+| `run-statement` ([`src/statement.ts`](src/statement.ts)) | a link action whose `specification.slug` is `run-statement` | runs one write, committed, and stores what it did (never rows) |
+
+Any other payload is refused by the SDK (`UNKNOWN_ACTION`). What reaches the agent (the route's stdout) is a summary:
+`{ action_id, status: success | failed | ignored, code?, message }`, never the statement, the rows or the database's words.
+
+```
+src/index.ts       environment → resolver → createWorker → main (describe, exec or gRPC serve)
+src/plugin.ts      definePlugin: the two routes
+src/readAction.ts  describe-database and run-query: verify, claim, authz, run, seal, report
+src/statement.ts   run-statement: verify, claim (with settle), authz, run, report
+src/seal.ts        sealed results v1 (X25519 + HKDF-SHA256 + AES-256-GCM)
+src/protocol.ts    the read actions' parameters and limits, CommandError
+src/classify.ts    what a statement does (read, write, destructive), for both routes
+src/platform.ts    nullplatform: the link action (GET, PATCH), the link, its action specifications, authz
+src/connection.ts  THE SEAM: resolveConnection(link) → { host, port, database, user, password, ssl }
+src/postgres.ts    PostgreSQL: the read-only transaction, the row and size caps, the errors
+src/cells.ts       what a value becomes in JSON, and type names
+dev/               the local database (setup.sh, seed.sql), a local runner (run.ts) and a local platform (serve.ts)
+```
+
+## Flow
+
+```
+plugin ── POST /link/{id}/action { specification_id, parameters: { …, reply_key } } ──▶ service-api (pending)
+service-api ── notification (source service) ──▶ agent channel (specification.slug in the three) ──▶ agent ──▶ this worker
+worker ── GET the action, the link and its action specifications; PATCH in_progress + claim; GET /authz ──▶ service-api
+worker ── resolveConnection(link) ──▶ PostgreSQL
+worker ── PATCH success | failed, results { claim, sealed, error.code } ──▶ service-api
+plugin ── polls GET /link/{id}/action/{actionId} until it ended; opens `sealed` with its private key
+```
+
+The notification only says WHICH action to run: its `id` and `link.id` (and `specification.slug`, for routing). The
+action, its specification and its parameters are read back from service-api with the agent's key, never cached; the
+envelope's own `parameters` are ignored. An approval configured on `service:action:create` holds the action in
+`pending_create`; the worker leaves it alone and runs it on the notification that follows the approval (`pending`).
+
+## The actions
+
+All three are `custom` and never retried (`retryable: false`); the reads run in parallel (`parallelize: true`), so
+several reads of one link do not wait for each other (main-service-api `ActionInstanceService.#validateIfNotExists`).
+`run-statement` keeps `parallelize: false`: one write per link at a time. Their specifications are
+[`postgres-db/specs/links/database-user/actions/`](../postgres-db/specs/links/database-user/actions); every parameter schema refuses fields it does not
+declare.
+
+### `describe-database` — `{ reply_key }`
+
+Sealed `data`:
+
+```
+{ engine: "postgresql", database, schemas: [{ name, tables: [{ name, kind: "table" | "view", columns: [{ name, type, nullable }] }] }], truncated }
+```
+
+- User schemas only: not `information_schema`, nor any `pg_*` schema (`pg_catalog`, `pg_toast`, temporary ones).
+- `table` is an ordinary or partitioned table; `view` is a view or materialized view. Foreign tables are not listed.
+- `type` is the type's `pg_type.typname` (`int4`, `text`, `timestamptz`, `_text` for `text[]`), the same names
+  `run-query` gives its columns.
+- Ordered by schema, table, then the column's position.
+- At most **200 tables** and **3000 columns in total**; `truncated: true` when either cap cut it.
+- A schema with no table or view is not listed. Tables are listed whether or not the role may read them (see
+  [Open decisions](#open-decisions)).
+
+### `run-query` — `{ sql, limit?, reply_key }`
+
+`sql`: required, not blank, at most 20000 characters, sent to the database exactly as written. `limit`: integer 1–1000,
+default 200. A statement that writes is refused before the database sees it, with the code the plugin offers
+`run-statement` for: `WRITE_STATEMENT` (only adds: run it with kind `write`) or `DESTRUCTIVE_STATEMENT` (changes or
+removes data: kind `destructive`). A read the database refuses as a write (a function with side effects) is
+`DESTRUCTIVE_STATEMENT` too.
+
+Sealed `data`:
+
+```
+{ columns: [{ name, type }], rows: Cell[][], row_count, truncated, cut_cells, elapsed_ms, command }      Cell = string | number | boolean | null
+```
+
+| Value | Cell |
+|---|---|
+| SQL `NULL` | `null` |
+| `bool` | `true` / `false` |
+| `int2`, `int4` | number |
+| `float4`, `float8` | number; `NaN`, `Infinity`, `-Infinity` stay text |
+| `int8`, `numeric` | text: no digit is lost |
+| dates, timestamps, intervals | the text PostgreSQL returns (it depends on the session's `TimeZone` and `DateStyle`) |
+| `json`, `jsonb` | the document without the whitespace between its tokens; nothing is re-parsed |
+| `bytea` | `\x…` hex (the transaction sets `bytea_output = 'hex'`) |
+| arrays and everything else | PostgreSQL's text form (`{1,2,NULL}`, `[1,5)`, a uuid, an enum label) |
+
+- A text cell longer than 2000 characters is cut to its first 2000 and ends with `…`. **`cut_cells`** lists every cut
+  cell as `[row, column, length]` (its place in `rows`, both from 0, and the whole text's length in characters).
+- `columns[].type`: the built-in name by OID; a type the worker does not know by OID is named by one extra `pg_type` read
+  in the same transaction; the numeric OID as a string only if `pg_type` has no such row.
+- **Row cap**: at most `limit + 1` rows are fetched (through a portal, in batches of 100); the extra row only sets
+  `truncated`. A statement that must compute everything first (a sort, an aggregate) still does, within the timeout.
+- **Size cap**: the rows take at most 512 KiB of JSON (`src/postgres.ts`); then the whole sealed plaintext must fit
+  512 KiB (`SEALED_MAX_BYTES`): rows are dropped from the end, with `truncated: true`, until it does
+  (`readAction.ts` `fitRows`). An answer whose columns alone do not fit is `RESULT_TOO_LARGE`.
+- `command`: the verb of the command tag; `null` when the server sent none (the row limit stopped the statement first,
+  or the statement was a comment alone).
+
+### `run-statement` — `{ sql, kind: write | destructive }`
+
+Unchanged by the sealing (`src/statement.ts`): the declared `kind` is checked against the statement (`KIND_MISMATCH`
+when it declares less than it does), the creator needs `service:link:read` **and** `service:link:write`, the action is
+claimed with a token that is read back after 1 s (two deliveries do not both commit), and the results say what the
+statement did: `{ command, rows_affected, row_count, truncated, elapsed_ms }` or `{ error: { code, message } }` with a
+message the worker wrote (the SQLSTATE class and position; never the database's words). No rows are kept.
+
+## The read actions, step by step (`src/readAction.ts`)
+
+1. **Matched** by `specification.slug`, with an action `id` and a `link.id` (`[A-Za-z0-9-]{1,64}` each). An id this
+   process is already running is left alone (`ALREADY_TAKEN`).
+2. **Verified** from service-api, in this order; any miss leaves the action alone (`ignored`, no PATCH), for a later
+   notification to find:
+   - `GET /link/{id}/action/{id}` is `pending` (`ACTION_NOT_PENDING`; `pending_create` is an approval not done yet);
+   - `GET /link/{id}` (without secrets) names a specification (`LINK_NOT_READY`), whose action specifications
+     (`GET /link_specification/{id}/action_specification`, cached 1 h) hold the action's `specification_id` as
+     `describe-database` or `run-query` (`NOT_A_READ_ACTION`);
+   - the link is `active` or `updating` (`LINK_NOT_READY`).
+3. **Refused before the claim**, the same way by any run: the action fails with `results.error.code` only.
+   - `BAD_REQUEST`: parameters outside the specification (`src/protocol.ts`, the same rules as the schema), or a
+     `reply_key` that is not one canonical 32-byte X25519 public key or is a low-order point (`src/seal.ts`).
+   - `LINK_ACCESS_DENIED`: the action names no `created_by`.
+4. **Claimed**, lightly: `PATCH { status: in_progress, results: { claim: <random uuid> } }`. No settle and read-back
+   (run-statement has one): a duplicate read is harmless, and only the run whose claim is still stored reports (6).
+5. **Run**: the creator must hold **`service:link:read`** at the link's `entity_nrn` (`GET /authz?nrn=&action=&user_id=`,
+   never cached; `LINK_ACCESS_DENIED`, or `PERMISSION_CHECK_FAILED` when the check cannot be made). service-api lets
+   anyone with `service:action:create` on the link create the action, so this check is the worker's. Then
+   `resolveConnection(link)`, whose password the scrubber knows from then on, and the database.
+6. **Reported**: the answer, or the error, is sealed to `reply_key`. The action is read again and PATCHed only if it is
+   still `in_progress` with this run's claim (else `CLAIM_LOST`, nothing written):
+   - `{ status: success, results: { sealed }, messages: ["the query ran; the result is sealed to the requester"] }`;
+   - `{ status: failed, results: { error: { code }, sealed }, messages: ["run-query failed: <CODE>"] }`, where the
+     sealed payload is `{ ok: false, error: { status, code, message, sqlstate?, position? } }` with the database's own
+     message, SQLSTATE and position (only the requester can read them).
+   - A final PATCH that service-api answers with an error (too large, invalid) becomes `failed` with
+     `REPORT_FAILED`, so the plugin is not left polling; one that got no answer is not overwritten.
+
+| Code | Where | When |
+|---|---|---|
+| `ACTION_NOT_PENDING`, `NOT_A_READ_ACTION`, `LINK_NOT_READY`, `LINK_NOT_FOUND`, `NOT_FOUND`, `NO_CREDENTIALS`, `ALREADY_TAKEN`, `CLAIM_LOST` | agent summary only | left alone (`ignored`) |
+| `BAD_REQUEST` | `results.error.code` | parameters or reply key refused, before the claim |
+| `LINK_ACCESS_DENIED` | `results.error.code` | no creator (before the claim), or the creator lacks `service:link:read` |
+| `PERMISSION_CHECK_FAILED` | `results.error.code` | `/authz` could not be asked |
+| `WRITE_STATEMENT`, `DESTRUCTIVE_STATEMENT` | `results.error.code` | the statement writes: run it as `run-statement` with that kind |
+| `QUERY_FAILED` | `results.error.code` | the database refused the statement (message, `sqlstate`, `position` sealed) |
+| `SEVERAL_STATEMENTS` | `results.error.code` | more than one statement in the text |
+| `QUERY_TIMEOUT`, `QUERY_CANCELED` | `results.error.code` | `statement_timeout`, or a cancel on the server |
+| `DATABASE_UNREACHABLE` | `results.error.code` | the connection could not be opened or was lost |
+| `RESULT_TOO_LARGE` | `results.error.code` | the sealed plaintext would pass 512 KiB |
+| `REPORT_FAILED` | `results.error.code` | service-api refused the final report |
+| `WORKER`, `PLATFORM`, connection resolver codes | `results.error.code` | anything else after the claim |
+
+## Sealed results v1 (`src/seal.ts`)
+
+What is stored on a link action is readable by anyone with `service:action:read` on the link, and copied wherever
+actions are copied (approvals that cover `service:action:create`, the lake). So a read's answer is encrypted to a key
+only the browser tab that asked holds:
+
+```
+plugin:  sk_c = 32 random bytes (crypto.getRandomValues); reply_key = base64url(no pad)(X25519 public key of sk_c)
+worker:  (sk_w, pk_w) = fresh X25519 key pair
+         shared = X25519(sk_w, reply_key)                                       all-zero → BAD_REQUEST
+         key    = HKDF-SHA256(ikm = shared, salt = pk_w || pk_c, info = "np-link-action-sealed/v1:" + action_id, 32)
+         iv     = 12 random bytes
+         ct     = AES-256-GCM(key, iv, UTF-8(JSON.stringify(payload)), aad = UTF-8(action_id)) || 16-byte tag
+         sealed = { v: 1, epk: b64url(pk_w), iv: b64url(iv), ct: b64url(ct) }
+payload: { ok: true, data } | { ok: false, error: { status, code, message, sqlstate?, position? } }
+```
+
+The plugin, the S3 worker and this worker implement the same format; `test/seal.test.ts` reproduces the shared test
+vector byte for byte (client key 32 × `0x11`, worker key 32 × `0x22`, IV 12 × `0x33`). Bun's `node:crypto` passes it,
+so no other library is used. The key and the AAD bind a sealed result to its action: copied onto another, it does not open.
+
+**What stays in clear on a read action**, readable with `service:action:read` on the link:
+
+- the parameters: the SQL text of `run-query`, its `limit`, and the `reply_key` (a public key: harmless). The SQL
+  cannot be a secret parameter: service-api masks secrets on every `GET` of an action, so the worker could no longer
+  read it back to verify it;
+- `created_by`, the timestamps, the status, the claim token;
+- a generic message (`run-query started`, `the query ran; the result is sealed to the requester`,
+  `run-query failed: <CODE>`), and `results.error.code` when it failed.
+
+The rows, the schema and the database's messages exist only inside `sealed`. A late or duplicate run seals to a key
+the tab has already dropped, so its result is unreadable. Caps stay: 1000 rows (`limit + 1` fetched), 2000 characters
+per cell, 512 KiB of sealed plaintext (about 683 KiB of base64url, under fastify's default 1 MiB body; the API gateway's
+own limit is not verified). `run-statement` results are not sealed: they hold no rows.
+
+Neither route logs a statement, a row or the database's words: a log line names the action, the code and, for
+`QUERY_FAILED`, the SQLSTATE and position; the worker's own messages are scrubbed of the connection's password.
+
+## Read-only: what enforces it, and what it does not cover
+
+`run-query` is classified first (`src/classify.ts`), but what enforces read-only is the database. Every read runs on a
+connection of its own:
+
+```
+BEGIN TRANSACTION READ ONLY; SET LOCAL statement_timeout = <budget>; SET LOCAL bytea_output = 'hex'
+<the caller's statement, through the extended query protocol>
+ROLLBACK
+```
+
+and the connection is closed, whatever happened. That gives, with a test for each (`test/postgres.test.ts`, run as the
+**superuser** so that only the transaction stands in the way):
+
+- **Writes are refused by PostgreSQL**: `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, every `CREATE`/`ALTER`/`DROP`,
+  `GRANT`, temporary tables, `COPY … FROM`, and writes hidden in a CTE, `SELECT … INTO`, `EXPLAIN ANALYZE` or a `DO` block.
+- **One statement per request**: the extended protocol takes one, so `select 1; drop table x` is refused whole.
+- **The transaction cannot be reopened for writing from inside a statement**.
+- **Nothing leaks to the next request**: session settings, advisory locks and prepared statements die with the connection.
+- **Bounded time and size**: `statement_timeout` (10 s by default), `limit + 1` rows, 512 KiB, 2000 characters per
+  cell. `COPY … TO STDOUT` is refused. A database that stops answering is dropped at the worker's own deadline.
+
+What it does **not** protect against — **the real boundary is the database role the link connects as**: anything the
+role may `SELECT` is readable; functions with side effects outside the database (`pg_terminate_backend`,
+`pg_read_file`, `COPY … TO PROGRAM`, `dblink`) if the role is privileged enough; load (every request opens a
+connection; there is no pool). Use a role with `CONNECT`, `USAGE` and `SELECT` only (as `browser_ro` in
+`dev/seed.sql`); a replica is better still.
+
+## Where the connection comes from: a seam, two resolvers
+
+The routes call `resolveConnection(link) → { host, port, database, user, password, ssl }`
+([`src/connection.ts`](src/connection.ts)). Exactly one resolver is configured:
+
+- `SQL_BROWSER_RESOLVER=postgres-db` — links of the in-cluster PostgreSQL service (specification `postgres-db`). The
+  address comes from the service's attributes (`hostname`, `port`, `dbname`), the user from the link's (`username`
+  and the secret `password`). Any other service is refused (`SERVICE_NOT_SUPPORTED`). The agent's API key needs to read
+  link secrets. Plain TCP: the worker must run inside that cluster.
+- `SQL_BROWSER_DEV_DATABASE_URL=postgresql://user:password@host[:port]/database[?sslmode=disable|verify-full]` — when
+  set, **every link resolves to that one database**. The action is still verified; the link does not choose the
+  database. Never in a customer organization; the worker logs a warning at startup.
+- With neither, or both, **the worker refuses to start** (exit 1, a message on stderr), whatever it was started for.
+
+## Environment
+
+| Variable | Meaning |
+|---|---|
+| `NP_API_KEY`, `NP_API_URL` | injected by the agent at spawn; the worker reads and reports on link actions, reads links, their action specifications and authz with them |
+| `NP_PACKAGE_NAME`, `NP_PACKAGE_VERSION` | the package's name (default `sql-browser`) and version |
+| `SQL_BROWSER_RESOLVER` | `postgres-db`: the connection is read from the link and its service |
+| `SQL_BROWSER_DEV_DATABASE_URL` | development resolver: the one database every link opens |
+| `SQL_BROWSER_STATEMENT_TIMEOUT_MS` | `statement_timeout` of each request, default 10000 |
+| `SQL_BROWSER_CONNECT_TIMEOUT_MS` | how long opening the connection may take, default 3000 |
+
+The agent's key reads the action and PATCHes it (service-api asks `service:action:write` for a PATCH,
+`ActionController.canUpdate`), reads the link (and its secrets, for `postgres-db`), the link specification's action
+specifications, and `/authz`. The exact grants an agent's key needs for all of this were not checked in a real
+organization yet.
+
+## Develop
+
+```bash
+bun install
+dev/setup.sh        # the local database: container np-query-poc-postgres, 127.0.0.1:55440, database shop; writes dev/.env
+bun run test        # unit + integration against that database (the integration suites skip, saying why, without it)
+bun run typecheck
+bun run lint
+```
+
+Run one action through the real worker against the local database, with nullplatform replaced by a stand-in that lives
+for that one run ([`dev/run.ts`](dev/run.ts): token, the pending action with a fresh reply key, the link and its action
+specifications, authz granted, the worker's PATCHes merged). A read's sealed result is printed opened, as the plugin
+opens it:
+
+```bash
+bun dev/run.ts describe-database
+bun dev/run.ts run-query "SELECT * FROM order_totals ORDER BY total DESC" 5
+bun dev/run.ts run-statement "INSERT INTO …" write        # browser_ro cannot write: QUERY_FAILED (SQLSTATE 42501)
+bun run build && SQL_BROWSER_DEV_WORKER=./dist/worker bun dev/run.ts run-query "SELECT 1"     # the compiled binary
+```
+
+Serve the query explorer plugin's real backend, with no organization ([`dev/serve.ts`](dev/serve.ts)): a stand-in for
+service-api that stays up. It answers the plugin (a service's links, their applications, the link specification's action
+specifications, `POST` and `GET` of link actions) and, for each action created, hands its notification to this worker,
+started once as the agent starts it (gRPC); it answers the worker's own calls (token, action GET and PATCH, link,
+action specifications, authz). Parameters are validated against the service's action specifications, a non-active link is refused as
+service-api refuses it (`Only active links can execute custom actions`), and a `run-statement` waits for the last one
+to end. What could not be taken from code is marked `UNVERIFIED` in the file.
+
+```bash
+bun run dev:api                                   # http://127.0.0.1:55441, CORS for http://localhost:* pages
+SQL_BROWSER_DEV_API_PORT=55450 bun run dev:api    # another port; SQL_BROWSER_* settings reach the worker
+```
+
+It serves one `postgres-db` service (`svc-shop-db`, the id the plugin harness uses) with four links: one that can be
+queried, one still `creating`, one whose user lacks `service:link:read` (`LINK_ACCESS_DENIED`) and one on an application
+the user does not reach (403). Actions live in memory. Open the harness of frontend-ui-plugins with
+`?plugin=<the plugin's origin>&service=postgres-db&api=http://127.0.0.1:55441`.
+
+`dev/seed.sql` builds `shop`: `public.customers` (60), `products` (40), `orders` (200), `order_items` (500), the view
+`order_totals`, `analytics.daily_revenue` (14), and the role `browser_ro` (`CONNECT`, `USAGE`, `SELECT`).
+
+## Attaching it to nullplatform
+
+1. **An image whose entrypoint is the worker** (`Dockerfile`: `bun build --compile`). The controlplane agent spawns it,
+   dials it over gRPC and injects `NP_API_KEY`/`NP_API_URL`; exec'd with `NP_ACTION_CONTEXT` instead, it answers that
+   one document on stdout. Locally: `docker build -t sql-browser .` from this folder. The release does not build or
+   publish this image yet: it is not the service's image (`../Dockerfile`), which runs worker-bridge.
+2. **The three action specifications** of [`postgres-db/specs/links/database-user/actions/`](../postgres-db/specs/links/database-user/actions) on the link
+   specification (`database-user` of `postgres-db`). The publish stack (`postgres-db/publish`) does not register
+   link action specifications yet (tofu-modules' `service_package_publish` publishes only service actions): they are
+   created with `POST /link_specification/{id}/action_specification`.
+3. **An agent channel** on source `service` whose filter routes `specification.slug` in `run-statement`, `run-query`,
+   `describe-database` to the agent that runs this image; any other channel of those links excludes them.
+
+## Open decisions
+
+- **The light claim of the reads.** Two deliveries in two processes can both run a read; only the one whose claim is
+  stored last reports, and both seal to the same reply key, so the plugin reads one of them. If a run finishes before
+  another's claim lands, the later claim moves the action back to `in_progress` and its own result replaces the first.
+  Harmless for a read (one more query on the database); a compare-and-set on service-api (PATCH only from `pending`)
+  would close it for both routes.
+- **The SQL text is in clear on the action** (see the README). A secret parameter would hide it from viewers, but
+  service-api masks secrets on every `GET` of an action, so the worker could not read it back to verify it.
+- **The API gateway's body limit is not verified.** 512 KiB of plaintext is about 683 KiB of base64url; fastify's
+  default is 1 MiB and main-service-api sets no `bodyLimit`.
+- **`describe-database` lists every table of the user schemas**, readable by the role or not. Filtering by
+  `has_table_privilege` is one `WHERE` clause.
+- **`position` and `sqlstate` still travel twice** inside the sealed error (fields and message suffixes); the sealed
+  payload keeps both, so the suffixes could go once the plugin reads the fields.
+- **`command` is `null` when the row limit stopped the statement**: PostgreSQL sends the tag only at the end.
+- **Type names are `typname`** (`int4`, `_text`, `varchar`), in both reads.
+- **`sql` length** is counted in UTF-16 units by the worker and in code points by a JSON Schema validator.
+- **No pool, no concurrency limit** in the worker: one connection per request. The plugin is meant to bound it (at most 4
+  reads in flight per link, 8 in all, per the design; not checked from this folder).
+- **The `postgres-db` resolver** has not run against a real link from this folder; the RDS and Aurora services need
+  their own resolver and a TLS decision.

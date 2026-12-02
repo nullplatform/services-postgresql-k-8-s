@@ -11,6 +11,7 @@ The service lives under [`postgres-db/`](./postgres-db) so the repo stays open f
 - Creates a dedicated PostgreSQL user per link with scoped `read` / `write` / `admin` permissions
 - Exposes `HOSTNAME` / `PORT` / `DBNAME` from the service and `USERNAME` / `PASSWORD` (secret) per link
 - Supports ad-hoc `run-ddl-query` and `run-dml-query` actions executed by a throw-away client pod
+- Declares the query explorer's three custom link actions (`specs/links/database-user/actions/`), run by its own worker ([`worker/`](./worker)), not by a workflow
 
 ## Repository Layout
 
@@ -20,6 +21,7 @@ The service lives under [`postgres-db/`](./postgres-db) so the repo stays open f
 │   ├── specs/
 │   │   ├── service-spec.json.tpl         # Service schema (attributes user sees)
 │   │   ├── links/database-user.json.tpl  # Link schema (permissions, credentials)
+│   │   ├── links/database-user/actions/  # The query explorer's link actions (run by worker/, not by a workflow)
 │   │   └── actions/
 │   │       ├── run-ddl-query.json.tpl
 │   │       └── run-dml-query.json.tpl
@@ -30,6 +32,7 @@ The service lives under [`postgres-db/`](./postgres-db) so the repo stays open f
 │   ├── values.yaml                       # Static config (namespace, chart repo, chart version)
 │   └── values.yaml.tpl                   # Bitnami chart values template (gomplate)
 ├── tofu-module/                          # deprecated: registers a copy; kept for root modules that source it
+├── worker/                               # The query explorer's worker: its own image (worker/Dockerfile)
 └── README.md
 ```
 

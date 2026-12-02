@@ -1,0 +1,2 @@
+# The query explorer's worker is its own image (worker/Dockerfile); it does not belong in the service's.
+worker

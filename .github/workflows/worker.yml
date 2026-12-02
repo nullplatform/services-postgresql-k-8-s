@@ -1,0 +1,33 @@
+name: worker
+
+# The query explorer's worker (worker/): tests, typecheck and lint, on every pull request that touches
+# it or the link action specifications it answers. It is its own image (worker/Dockerfile), not the
+# service's: the release does not build it yet.
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "worker/**"
+      - "postgres-db/specs/links/database-user/actions/**"
+      - ".github/workflows/worker.yml"
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - run: bun install --frozen-lockfile
+      - run: bun run test
+      - run: bun run typecheck
+      - run: bun run lint
