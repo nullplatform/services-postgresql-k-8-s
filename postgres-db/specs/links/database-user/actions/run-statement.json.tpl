@@ -4,7 +4,7 @@
   "type": "custom",
   "annotations": {},
   "retryable": false,
-  "parallelize": false,
+  "parallelize": true,
   "parameters": {
     "schema": {
       "type": "object",

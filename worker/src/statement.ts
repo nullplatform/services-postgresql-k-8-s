@@ -23,6 +23,7 @@ import { classify } from "./classify";
 import type { ResolveConnection } from "./connection";
 import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError } from "./platform";
 import { type Database, QueryError, redact } from "./postgres";
+import { logText } from "./logText";
 import { CommandError, SQL_MAX } from "./protocol";
 
 export const STATEMENT_ACTION = "run-statement";
@@ -166,7 +167,7 @@ const SQLSTATE_CLASSES: Record<string, string> = {
  * What a failed action keeps: the code, and a message the worker wrote. Text that comes from the
  * database (a refusal, a connection error naming its address) is replaced; where the explorer reads
  * something from it (the SQLSTATE and position of a refusal, the time limit), that part is kept in
- * the same form. The whole error goes to the worker's log, with the password removed.
+ * the same form. The worker's log gets the code, SQLSTATE and position too, never the database's words (logText).
  */
 function failure(error: unknown): { code: string; message: string } {
   if (error instanceof QueryError) {
@@ -204,9 +205,18 @@ export interface StatementOptions {
   log?: (text: string) => void;
   /** How long a claim settles before it is read back (CLAIM_SETTLE_MS); the tests use 0. */
   claimSettleMs?: number;
+  /** The waits before each new try of the final report (REPORT_RETRY_MS); the tests use zeros. */
+  reportRetryMs?: readonly number[];
 }
 
-export function createStatementHandler({ platform, database, resolveConnection, log = (text: string) => console.error(text), claimSettleMs = CLAIM_SETTLE_MS }: StatementOptions): StatementHandler {
+/**
+ * The waits before each new try of the final report. The statement has already committed (or
+ * failed) by then, and the report is the only thing that tells the requester: one lost to a
+ * passing error would leave the action in_progress forever.
+ */
+const REPORT_RETRY_MS = [1_000, 3_000, 9_000];
+
+export function createStatementHandler({ platform, database, resolveConnection, log = (text: string) => console.error(text), claimSettleMs = CLAIM_SETTLE_MS, reportRetryMs = REPORT_RETRY_MS }: StatementOptions): StatementHandler {
   // In this process, an action id is taken before the first await: a second delivery while the
   // first is being checked finds it taken. Released when the action is left alone, kept once it ran.
   const claimed = new Set<string>();
@@ -262,10 +272,23 @@ export function createStatementHandler({ platform, database, resolveConnection, 
       };
     } catch (error) {
       const { code, message: text } = failure(error);
-      log(`[sql-browser] run-statement ${actionId} failed: ${code}: ${redact(rawText(error), secrets)}`);
+      // Never the database's own words here: they can quote values from the statement or the table.
+      log(`[sql-browser] run-statement ${actionId} failed: ${logText(error, secrets)}`);
       report = { status: "failed", results: { error: { code, message: redact(text, secrets) } }, messages: [message("error", `${code}: ${redact(text, secrets)}`)] };
     }
-    await platform.updateLinkAction(linkId, actionId, report);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await platform.updateLinkAction(linkId, actionId, report);
+        break;
+      } catch (error) {
+        const wait = reportRetryMs[attempt];
+        if (wait === undefined) {
+          log(`[sql-browser] run-statement ${actionId} ${report.status} but not reported after ${attempt + 1} tries: ${logText(error, secrets)}`);
+          return { action_id: actionId, status: report.status as "success" | "failed", message: `the statement ${report.status === "success" ? "ran" : "failed"}, but the action could not be updated` };
+        }
+        await new Promise((resolve) => setTimeout(resolve, wait));
+      }
+    }
     log(`[sql-browser] run-statement ${actionId} ${report.status}`);
     return { action_id: actionId, status: report.status as "success" | "failed", message: report.messages?.[0]?.message ?? "" };
   };

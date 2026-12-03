@@ -35,6 +35,7 @@ import { randomUUID } from "node:crypto";
 import { classify } from "./classify";
 import type { DatabaseConnection, ResolveConnection } from "./connection";
 import { type Link, type LinkActionReport, type Platform, PlatformError } from "./platform";
+import { codeOf, logText } from "./logText";
 import { type Database, type QueryResult, QueryError, redact } from "./postgres";
 import { CommandError, READ_ACTIONS, type ReadActionSlug, type ReadParameters, parseReadParameters } from "./protocol";
 import { SEALED_MAX_BYTES, type Sealed, type SealedPayload, checkReplyKey, seal } from "./seal";
@@ -150,16 +151,6 @@ function describeError(error: unknown): SealedError {
   return { status: 500, code: "WORKER", message: (error as Error)?.message ?? String(error) };
 }
 
-const codeOf = (error: unknown): string => (error instanceof CommandError || error instanceof PlatformError || error instanceof QueryError ? error.code : "WORKER");
-
-/**
- * What the worker's log may say about an error: the code, a QueryError's SQLSTATE and position (never
- * its message, which is the database's and can quote values), and the worker's own text for the rest.
- */
-function logText(error: unknown, secrets: string[]): string {
-  if (error instanceof QueryError) return `${error.code}${error.sqlstate ? ` (SQLSTATE ${error.sqlstate})` : ""}${error.position === undefined ? "" : ` (position ${error.position})`}`;
-  return `${codeOf(error)}: ${redact((error as Error)?.message ?? String(error), secrets)}`;
-}
 
 const byteSize = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
 

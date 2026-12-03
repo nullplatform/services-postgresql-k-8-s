@@ -60,7 +60,7 @@ function setup(action: Partial<LinkAction> & { parameters?: Record<string, unkno
   const api = fakeServiceApi(action, options);
   const { database, ran } = fakeDatabase(options);
   const logged: string[] = [];
-  const handler = createStatementHandler({ platform: api.platform, database, resolveConnection: async () => CONNECTION, log: (text) => void logged.push(text), claimSettleMs: 0 });
+  const handler = createStatementHandler({ platform: api.platform, database, resolveConnection: async () => CONNECTION, log: (text) => void logged.push(text), claimSettleMs: 0, reportRetryMs: [0, 0, 0] });
   return { handler, payload: PAYLOAD, ran, logged, ...api };
 }
 
@@ -209,9 +209,41 @@ describe("run-statement", () => {
         results: { error: { code: "QUERY_FAILED", message: "the database refused the statement: a data exception (a value of the wrong type or out of range) (SQLSTATE 22P02) (position 31)" } },
       });
       expect(JSON.stringify(reports)).not.toContain("4111");
-      // The worker's log keeps the whole error, with the password removed.
-      expect(logged.join("\n")).toContain('"4111-1111" for [redacted]');
+      // S16 (review 2026-12-02): the worker's log says what failed, never the database's words, which
+      // quoted a value of the statement (and the cluster's logs may be shipped elsewhere).
+      expect(logged.join("\n")).toContain("run-statement act-1 failed: QUERY_FAILED (SQLSTATE 22P02) (position 31)");
+      expect(logged.join("\n")).not.toContain("4111");
       expect(logged.join("\n")).not.toContain("s3cret");
+    });
+
+    test("a final report lost to a passing error is tried again, so the action does not stay in_progress", async () => {
+      const { handler, payload, platform, reports, logged } = setup({ parameters: { sql: "insert into t values (1)", kind: "write" } });
+      const update = platform.updateLinkAction;
+      let failures = 2;
+      platform.updateLinkAction = async (linkId, actionId, report) => {
+        if (report.status === "success" && failures-- > 0) throw new Error("socket hang up");
+        return update(linkId, actionId, report);
+      };
+      expect(await handler(payload)).toMatchObject({ status: "success" });
+      expect(reports.at(-1)).toMatchObject({ status: "success" });
+      expect(logged.at(-1)).toBe("[sql-browser] run-statement act-1 success");
+    });
+
+    test("a final report that keeps failing is logged and answered, after four tries", async () => {
+      const { handler, payload, platform, stored, logged } = setup({ parameters: { sql: "insert into t values (1)", kind: "write" } });
+      const update = platform.updateLinkAction;
+      let finalTries = 0;
+      platform.updateLinkAction = async (linkId, actionId, report) => {
+        if (report.status === "success") {
+          finalTries++;
+          throw new Error("service-api answered 503");
+        }
+        return update(linkId, actionId, report);
+      };
+      expect(await handler(payload)).toEqual({ action_id: "act-1", status: "success", message: "the statement ran, but the action could not be updated" });
+      expect(finalTries).toBe(4);
+      expect(stored.status).toBe("in_progress");
+      expect(logged.at(-1)).toBe("[sql-browser] run-statement act-1 success but not reported after 4 tries: WORKER: service-api answered 503");
     });
 
     test.each([

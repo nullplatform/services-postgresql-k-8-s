@@ -50,9 +50,11 @@ envelope's own `parameters` are ignored. An approval configured on `service:acti
 
 ## The actions
 
-All three are `custom` and never retried (`retryable: false`); the reads run in parallel (`parallelize: true`), so
-several reads of one link do not wait for each other (main-service-api `ActionInstanceService.#validateIfNotExists`).
-`run-statement` keeps `parallelize: false`: one write per link at a time. Their specifications are
+All three are `custom` and never retried (`retryable: false`), and all three run in parallel (`parallelize: true`), so
+several actions of one link do not wait for each other (main-service-api `ActionInstanceService.#validateIfNotExists`).
+That includes `run-statement`: with `parallelize: false`, one write waiting for its approval (or left `in_progress`)
+blocked every other write of the link. PostgreSQL already runs concurrent statements safely, each in its own
+transaction; what parallel writes give up is an order between them, which an approval never guaranteed anyway. Their specifications are
 [`postgres-db/specs/links/database-user/actions/`](../postgres-db/specs/links/database-user/actions); every parameter schema refuses fields it does not
 declare.
 
