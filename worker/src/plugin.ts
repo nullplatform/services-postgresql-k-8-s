@@ -1,6 +1,9 @@
 /**
- * The worker: one plugin, two routes, both link actions of the database's link.
+ * The worker: one plugin, three routes, all link actions of the database's link.
  *
+ *   ephemeral-read: every `service:action:execute` delivery, the synchronous execution of an
+ *   ephemeral read (ephemeral.ts), answered on stdout in the same call, sealed to the execution's
+ *   reply key; never a PATCH, and never another route, whatever its slug.
  *   read-action: `describe-database` and `run-query` (readAction.ts), every read of the query
  *   explorer, its result sealed to the browser tab that asked for it.
  *   run-statement: the link's `run-statement` action (statement.ts), every write, run and reported
@@ -9,6 +12,7 @@
  * Any other payload is refused by the SDK (`UNKNOWN_ACTION`): this worker runs nothing else.
  */
 import { definePlugin, type Plugin, type Route } from "@nullplatform/plugin";
+import { type EphemeralReadHandler, isEphemeralPayload } from "./ephemeral";
 import { type ReadActionHandler, isReadActionPayload } from "./readAction";
 import { type StatementHandler, isStatementPayload } from "./statement";
 
@@ -17,6 +21,16 @@ export interface WorkerOptions {
   package: { name: string; version: string };
   read: ReadActionHandler;
   statement: StatementHandler;
+  ephemeral: EphemeralReadHandler;
+}
+
+export function ephemeralReadRoute(handler: EphemeralReadHandler): Route {
+  return {
+    name: "ephemeral-read",
+    match: (payload) => isEphemeralPayload(payload),
+    // The answer itself, sealed: service-api hands it back to the requester in the same call and stores none of it.
+    handler: async (payload) => ({ stdout: JSON.stringify(await handler(payload)) }),
+  };
 }
 
 export function readActionRoute(handler: ReadActionHandler): Route {
@@ -38,5 +52,5 @@ export function statementRoute(handler: StatementHandler): Route {
 }
 
 export function createWorker(options: WorkerOptions): Plugin {
-  return definePlugin({ package: options.package, routes: [readActionRoute(options.read), statementRoute(options.statement)] });
+  return definePlugin({ package: options.package, routes: [ephemeralReadRoute(options.ephemeral), readActionRoute(options.read), statementRoute(options.statement)] });
 }

@@ -46,9 +46,9 @@ export const LINK_PERMISSION: Record<ReadActionSlug, string> = {
   "run-query": "service:link:read",
 };
 
-const ID = /^[A-Za-z0-9-]{1,64}$/;
-const record = (x: unknown): Record<string, unknown> | undefined => (x && typeof x === "object" && !Array.isArray(x) ? (x as Record<string, unknown>) : undefined);
-const isReadSlug = (slug: unknown): slug is ReadActionSlug => (READ_ACTIONS as readonly unknown[]).includes(slug);
+export const ID = /^[A-Za-z0-9-]{1,64}$/;
+export const record = (x: unknown): Record<string, unknown> | undefined => (x && typeof x === "object" && !Array.isArray(x) ? (x as Record<string, unknown>) : undefined);
+export const isReadSlug = (slug: unknown): slug is ReadActionSlug => (READ_ACTIONS as readonly unknown[]).includes(slug);
 
 /** Whether a payload is a read link action: one of the read slugs, an action id and a link. */
 export function isReadActionPayload(payload: Record<string, unknown>): boolean {
@@ -65,7 +65,7 @@ export interface ReadOutcome {
 
 export type ReadActionHandler = (payload: Record<string, unknown>) => Promise<ReadOutcome>;
 
-interface Verified {
+export interface Verified {
   link: Link;
   slug: ReadActionSlug;
   parameters: ReadParameters;
@@ -81,6 +81,8 @@ async function verify(platform: Platform, linkId: string, actionId: string): Pro
   const action = await platform.getLinkAction(linkId, actionId);
   // `pending_create`: an approval holds it. Anything else: another run has it, or it ended.
   if (action.status !== "pending") throw new CommandError(`action ${actionId} is ${action.status ?? "unknown"}, not pending`, 409, "ACTION_NOT_PENDING");
+  // An ephemeral action is a permission: it runs only through an execution service-api records (ephemeral.ts), never from this delivery.
+  if (action.execution_mode === "ephemeral") throw new CommandError(`action ${actionId} is ephemeral: it runs only through its executions`, 409, "ACTION_IS_EPHEMERAL");
   const link = await platform.getLink(linkId, { secrets: false });
   if (!link.specification_id) throw new CommandError(`link ${linkId} names no specification`, 409, "LINK_NOT_READY");
   const slug = (await platform.listLinkActionSpecifications(link.specification_id)).find((spec) => spec.id === action.specification_id)?.slug;
@@ -98,7 +100,7 @@ async function verify(platform: Platform, linkId: string, actionId: string): Pro
  * The user who created the action holds the read's permission at the link's own NRN: the same
  * check the services API makes to read the link. A check that cannot be made refuses.
  */
-async function checkPermission(platform: Platform, linkId: string, { link, slug, createdBy }: Verified): Promise<void> {
+export async function checkPermission(platform: Platform, linkId: string, { link, slug, createdBy }: Pick<Verified, "link" | "slug" | "createdBy">): Promise<void> {
   if (typeof link.entity_nrn !== "string" || !link.entity_nrn) throw new CommandError(`link ${linkId} has no NRN to check permissions at`, 403, "LINK_ACCESS_DENIED");
   const permission = LINK_PERMISSION[slug];
   let granted: boolean;
@@ -120,7 +122,7 @@ const writeRefused = (kind: "write" | "destructive", verb: string | null, reason
     ? new QueryError(`this statement writes (${verb}): run it as the link's run-statement action with kind "write"`, 409, "WRITE_STATEMENT")
     : new QueryError(`this statement changes or removes data, or acts on the server (${reasons.join(", ") || verb}): run it as the link's run-statement action with kind "destructive"`, 409, "DESTRUCTIVE_STATEMENT");
 
-async function runOnDatabase(database: Database, { slug, parameters }: Verified, connection: DatabaseConnection): Promise<unknown> {
+export async function runOnDatabase(database: Database, { slug, parameters }: Pick<Verified, "slug" | "parameters">, connection: DatabaseConnection): Promise<unknown> {
   if (slug === "describe-database") return database.describe(connection);
   const sql = parameters.sql!;
   const { kind, verb, reasons } = classify(sql);
@@ -135,17 +137,17 @@ async function runOnDatabase(database: Database, { slug, parameters }: Verified,
 }
 
 /** The same error with every secret removed from its message. */
-function scrub(error: unknown, secrets: string[]): unknown {
+export function scrub(error: unknown, secrets: string[]): unknown {
   if (error instanceof CommandError) return new CommandError(redact(error.message, secrets), error.status, error.code);
   if (error instanceof PlatformError) return new PlatformError(redact(error.message, secrets), error.status, error.code);
   if (error instanceof QueryError) return new QueryError(redact(error.message, secrets), error.status, error.code, error.position, error.sqlstate);
   return new Error(redact((error as Error)?.message ?? String(error), secrets));
 }
 
-type SealedError = Extract<SealedPayload, { ok: false }>["error"];
+export type SealedError = Extract<SealedPayload, { ok: false }>["error"];
 
 /** An error as the requester reads it, sealed: the database's own message, SQLSTATE and position included. */
-function describeError(error: unknown): SealedError {
+export function describeError(error: unknown): SealedError {
   if (error instanceof QueryError) return { status: error.status, code: error.code, message: error.message, ...(error.position === undefined ? {} : { position: error.position }), ...(error.sqlstate === undefined ? {} : { sqlstate: error.sqlstate }) };
   if (error instanceof CommandError || error instanceof PlatformError) return { status: error.status, code: error.code, message: error.message };
   return { status: 500, code: "WORKER", message: (error as Error)?.message ?? String(error) };

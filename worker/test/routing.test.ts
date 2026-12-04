@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { type Logger, handle, noopTracing, recordingPlatform } from "@nullplatform/plugin";
 import { PlatformError } from "../src/platform";
 import { createWorker } from "../src/plugin";
+import type { EphemeralAnswer } from "../src/ephemeral";
 import type { ReadOutcome } from "../src/readAction";
 import type { StatementOutcome } from "../src/statement";
 
@@ -11,18 +12,20 @@ import type { StatementOutcome } from "../src/statement";
 function setup({ read = async (payload: Record<string, unknown>): Promise<ReadOutcome> => ({ action_id: String(payload.id), status: "success", message: "stub" }) } = {}) {
   const reads: Array<Record<string, unknown>> = [];
   const statements: Array<Record<string, unknown>> = [];
+  const executions: Array<Record<string, unknown>> = [];
   const logged: string[] = [];
   const worker = createWorker({
     package: { name: "sql-browser", version: "1.2.3" },
     read: async (payload) => (reads.push(payload), read(payload)),
     statement: async (payload): Promise<StatementOutcome> => (statements.push(payload), { action_id: String(payload.id), status: "success", message: "stub" }),
+    ephemeral: async (payload): Promise<EphemeralAnswer> => (executions.push(payload), { ok: true, sealed: { v: 1, epk: "e", iv: "i", ct: "c" } }),
   });
   const log: Logger = { debug: () => {}, info: (m) => void logged.push(`info ${m}`), warn: (m) => void logged.push(`warn ${m}`), error: (m) => void logged.push(`error ${m}`) };
   const answer = async (document: unknown) => {
     const { output, success } = await handle(worker, JSON.stringify(document), { log, fetch: recordingPlatform().fetch, tracing: noopTracing });
     return { success, output: JSON.parse(output) };
   };
-  return { worker, answer, reads, statements, logged };
+  return { worker, answer, reads, statements, executions, logged };
 }
 
 /** A link action's notification, as the agent delivers it: `{ notification: <the action's context> }`. */
@@ -48,6 +51,18 @@ describe("routing", () => {
     expect(success).toBe(true);
     expect(statements).toHaveLength(1);
     expect(reads).toEqual([]);
+  });
+
+  test("every service:action:execute goes to the ephemeral route, whatever its slug: its answer is stdout; no durable route runs", async () => {
+    const { answer, reads, statements, executions } = setup();
+    for (const slug of ["describe-database", "run-query", "run-statement", "anything"]) {
+      const { success, output } = await answer(linkAction(slug, { action: "service:action:execute", execution: { id: "exe-1", executed_by: "u-1", reply_key: "k", timeout_ms: 20000 } }));
+      expect(success).toBe(true);
+      expect(output).toEqual({ success: true, data: { stdout: JSON.stringify({ ok: true, sealed: { v: 1, epk: "e", iv: "i", ct: "c" } }) } });
+    }
+    expect(executions).toHaveLength(4);
+    expect(reads).toEqual([]);
+    expect(statements).toEqual([]);
   });
 
   test("anything else is nobody's: the SDK refuses it and no handler runs", async () => {
@@ -78,11 +93,11 @@ describe("routing", () => {
 });
 
 describe("describe", () => {
-  test("the package and its two routes; it registers nothing of its own", () => {
+  test("the package and its three routes; it registers nothing of its own", () => {
     const { worker } = setup();
     const manifest = worker.manifest();
     expect(manifest).toMatchObject({ name: "sql-browser", slug: "sql-browser", version: "1.2.3" });
     expect(manifest.components).toEqual([]);
-    expect(worker.routes.map((route) => route.name)).toEqual(["read-action", "run-statement"]);
+    expect(worker.routes.map((route) => route.name)).toEqual(["ephemeral-read", "read-action", "run-statement"]);
   });
 });
