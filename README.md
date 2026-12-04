@@ -11,7 +11,7 @@ The service lives under [`postgres-db/`](./postgres-db) so the repo stays open f
 - Creates a dedicated PostgreSQL user per link with scoped `read` / `write` / `admin` permissions
 - Exposes `HOSTNAME` / `PORT` / `DBNAME` from the service and `USERNAME` / `PASSWORD` (secret) per link
 - Supports ad-hoc `run-ddl-query` and `run-dml-query` actions executed by a throw-away client pod
-- Declares the query explorer's three custom link actions (`specs/links/database-user/actions/`), run by its own worker ([`worker/`](./worker)), not by a workflow
+- Declares the query explorer's three custom link actions (`specs/links/database-user/actions/`), run by its own worker ([`worker/`](./worker)), not by a workflow. The two reads (`describe-database`, `run-query`) are ephemeral: creating one asks for the permission, each execution is answered in the same call and its result is never stored; `run-statement` stays durable
 
 ## Repository Layout
 
