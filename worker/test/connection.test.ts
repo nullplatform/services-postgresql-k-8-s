@@ -87,17 +87,14 @@ describe("connection: the resolver the worker starts with", () => {
   });
 
   test("SQL_BROWSER_DEV_DATABASE_URL selects it", async () => {
-    const configured = configuredResolver({ SQL_BROWSER_DEV_DATABASE_URL: `postgresql://browser_ro:${PASSWORD}@127.0.0.1:55440/shop` }, NO_PLATFORM);
+    const configured = configuredResolver({ SQL_BROWSER_DEV_DATABASE_URL: `postgresql://browser_ro:${PASSWORD}@127.0.0.1:55440/shop` }, NO_PLATFORM)!;
     expect(configured.name).toBe("dev");
     expect((await configured.resolve({ id: "lnk-1" })).database).toBe("shop");
   });
 
-  test("with no resolver configured there is none: the worker is told why", () => {
-    for (const env of [{}, { SQL_BROWSER_DEV_DATABASE_URL: "" }, { DATABASE_URL: `postgresql://u:${PASSWORD}@host/db` }]) {
-      const error = refusal(() => configuredResolver(env, NO_PLATFORM));
-      expect(error.message).toStartWith("no connection resolver is configured");
-      expect(error.message).toContain("SQL_BROWSER_DEV_DATABASE_URL");
-      expect(error.message).toContain("SQL_BROWSER_RESOLVER=postgres-db");
+  test("with neither setting there is no resolver: the worker does not run the query explorer", () => {
+    for (const env of [{}, { SQL_BROWSER_DEV_DATABASE_URL: "" }, { SQL_BROWSER_RESOLVER: "" }, { DATABASE_URL: `postgresql://u:${PASSWORD}@host/db` }]) {
+      expect(configuredResolver(env, NO_PLATFORM)).toBeUndefined();
     }
   });
 
@@ -176,7 +173,7 @@ describe("connection: links of the in-cluster PostgreSQL service", () => {
 
   test("SQL_BROWSER_RESOLVER=postgres-db selects it; an unknown name, or both settings at once, refuse", async () => {
     const { platform } = fakePlatform({ service, secretLink });
-    const configured = configuredResolver({ SQL_BROWSER_RESOLVER: "postgres-db" }, platform);
+    const configured = configuredResolver({ SQL_BROWSER_RESOLVER: "postgres-db" }, platform)!;
     expect(configured.name).toBe("postgres-db");
     expect((await configured.resolve(verified)).database).toBe("appdb");
     expect(refusal(() => configuredResolver({ SQL_BROWSER_RESOLVER: "mysql" }, platform)).message).toContain("SQL_BROWSER_RESOLVER=mysql");

@@ -3,11 +3,14 @@ import { resolve } from "node:path";
 import { type PluginTestClient, startPluginProcess } from "@nullplatform/plugin/testing";
 import { db, integration } from "./database";
 
-// src/index.ts as it is started: it refuses to start without a connection resolver, and, with one,
-// answers the agent's gRPC protocol. No database and no platform are needed: the URLs below point
-// nowhere, and without an API key a read action is left alone before either is touched.
+// src/index.ts as it is started: without a connection resolver it starts and leaves the query
+// explorer's actions alone (test/grpc.test.ts); with a resolver it refuses to start on a setting it
+// cannot use, and otherwise answers the agent's gRPC protocol. No database and no platform are
+// needed: the URLs below point nowhere, and without an API key a read action is left alone before
+// either is touched.
 
 const ENTRY = resolve(import.meta.dir, "../src/index.ts");
+const FIXTURE = resolve(import.meta.dir, "fixtures/entrypoint");
 // A distinctive value: no output may contain it.
 const PASSWORD = "startup-Example-0001";
 const NOWHERE = `postgresql://nobody:${PASSWORD}@127.0.0.1:1/nowhere`;
@@ -24,13 +27,21 @@ async function start(env: Record<string, string>, args: string[] = []) {
 }
 
 describe("startup: the connection resolver", () => {
-  test("with none configured the worker refuses to start, whatever it was started for", async () => {
-    for (const args of [[], ["--describe"]]) {
-      const { stdout, stderr, exitCode } = await start({ NP_ACTION_CONTEXT: JSON.stringify(linkAction("run-query")) }, args);
-      expect(exitCode).toBe(1);
-      expect(stdout).toBe("");
-      expect(stderr).toContain("[sql-browser] refusing to start: no connection resolver is configured");
-      expect(stderr).toContain("SQL_BROWSER_DEV_DATABASE_URL");
+  test("with none configured the worker starts: it describes itself as the image names it", async () => {
+    const { stdout, exitCode } = await start({ NP_PACKAGE_NAME: "postgres-db", NP_PACKAGE_VERSION: "0.1.0" }, ["--describe"]);
+    expect(exitCode).toBe(0);
+    expect(JSON.parse(stdout)).toMatchObject({ name: "postgres-db", slug: "postgres-db", version: "0.1.0", components: [], agent: { selector: { package: "postgres-db" } } });
+  });
+
+  test("both settings at once, or a resolver it does not have, refuse to start, whatever it was started for", async () => {
+    for (const env of [{ SQL_BROWSER_RESOLVER: "postgres-db", SQL_BROWSER_DEV_DATABASE_URL: NOWHERE }, { SQL_BROWSER_RESOLVER: "mysql" }] as Array<Record<string, string>>) {
+      for (const args of [[], ["--describe"]]) {
+        const { stdout, stderr, exitCode } = await start({ ...env, NP_ACTION_CONTEXT: JSON.stringify(linkAction("run-query")) }, args);
+        expect(exitCode).toBe(1);
+        expect(stdout).toBe("");
+        expect(stderr).toContain("[sql-browser] refusing to start: ");
+        expect(stderr).not.toContain(PASSWORD);
+      }
     }
   });
 
@@ -50,7 +61,7 @@ describe("startup: the connection resolver", () => {
   test("with the development URL it describes itself, and says the resolver is the development one", async () => {
     const { stdout, stderr, exitCode } = await start({ SQL_BROWSER_DEV_DATABASE_URL: NOWHERE, NP_PACKAGE_VERSION: "0.1.0" }, ["--describe"]);
     expect(exitCode).toBe(0);
-    expect(JSON.parse(stdout)).toMatchObject({ name: "sql-browser", slug: "sql-browser", version: "0.1.0", components: [] });
+    expect(JSON.parse(stdout)).toMatchObject({ name: "worker", slug: "worker", version: "0.1.0", components: [] });
     expect(stderr).toContain("development connection resolver");
     expect(stdout + stderr).not.toContain(PASSWORD);
   });
@@ -69,6 +80,8 @@ describe("over the agent's gRPC protocol", () => {
     plugin = await startPluginProcess(ENTRY, {
       env: {
         SQL_BROWSER_DEV_DATABASE_URL: NOWHERE,
+        NP_SCOPE_ENTRYPOINT: FIXTURE,
+        NP_SERVICE_PATH: "/app/pkg/postgres-db",
         // No platform at all: an action is left alone before any request (NO_CREDENTIALS).
         ...NO_PLATFORM,
       },
@@ -85,10 +98,10 @@ describe("over the agent's gRPC protocol", () => {
     }
   });
 
-  test("any other command is refused: this worker runs nothing else", async () => {
+  test("any other command runs the bash entrypoint, as worker-bridge does", async () => {
     for (const document of [linkAction("delete-object"), { notification: { action: "service:action:create", slug: "create-database" } }, { notification: { id: "exec-1", action: "catalog:action:create", slug: "run-query", specification: { slug: "sql_browser" } } }]) {
       const response = await plugin.execute(document);
-      expect(response.result).toMatchObject({ success: false, errorCode: "UNKNOWN_ACTION" });
+      expect(response.result).toMatchObject({ success: true, exitCode: 0, data: { exitCode: 0, stdout: expect.stringContaining(`context=${JSON.stringify(document)}`) } });
     }
   });
 });

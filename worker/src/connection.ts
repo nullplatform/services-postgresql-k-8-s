@@ -128,18 +128,17 @@ export function createPostgresDbResolver(platform: ResolverPlatform): ResolveCon
 }
 
 /**
- * The resolver the worker's environment configures, and its name for the startup log. Exactly one
- * of SQL_BROWSER_RESOLVER and SQL_BROWSER_DEV_DATABASE_URL must be set; with neither, or both, the
- * worker refuses to start.
+ * The resolver the worker's environment configures, and its name for the startup log. At most one
+ * of SQL_BROWSER_RESOLVER and SQL_BROWSER_DEV_DATABASE_URL may be set: with both, or a value this
+ * worker cannot use, it refuses to start. With neither there is no resolver (undefined): the worker
+ * does not run the query explorer and leaves its actions alone.
  */
-export function configuredResolver(env: Record<string, string | undefined>, platform: ResolverPlatform): { name: string; resolve: ResolveConnection } {
+export function configuredResolver(env: Record<string, string | undefined>, platform: ResolverPlatform): { name: string; resolve: ResolveConnection } | undefined {
   const devUrl = env[DEV_DATABASE_URL];
   const named = env[RESOLVER];
   if (devUrl && named) throw new ConnectionConfigError(`${RESOLVER} and ${DEV_DATABASE_URL} are both set: this worker takes one of them`);
   if (devUrl) return { name: "dev", resolve: createDevResolver(devUrl) };
   if (named === POSTGRES_DB_RESOLVER) return { name: named, resolve: createPostgresDbResolver(platform) };
   if (named) throw new ConnectionConfigError(`${RESOLVER}=${named} is not a resolver this worker has (it has ${POSTGRES_DB_RESOLVER})`);
-  throw new ConnectionConfigError(
-    `no connection resolver is configured: this worker cannot tell which database a link opens. Set ${RESOLVER}=${POSTGRES_DB_RESOLVER} (the connection is read from the link and its service), or ${DEV_DATABASE_URL} (development only: every link then opens that one database).`,
-  );
+  return undefined;
 }

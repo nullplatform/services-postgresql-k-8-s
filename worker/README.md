@@ -1,25 +1,32 @@
-# sql-browser worker: the query explorer
+# worker: the query explorer, and the service's bash entrypoint
 
-One process, on [`@nullplatform/plugin`](https://www.npmjs.com/package/@nullplatform/plugin) 0.4.0, that lets the
-dashboard's query explorer run SQL against the PostgreSQL database behind a service link. **Every operation is a link
-action** of that link (a custom action of the link specification, `database-user` of `postgres-db`): the plugin creates
-it, service-api notifies the agent, the agent hands it to this worker, and the worker reports on the action itself. No
-catalog specification, entity or execution is involved. The link action flow and the sealed results are the same as
-the S3 browser worker's.
+The services/postgresql-k8s image's worker ([`../Dockerfile`](../Dockerfile) compiles it in): one process, on
+[`@nullplatform/plugin`](https://www.npmjs.com/package/@nullplatform/plugin) 0.4.0, that the controlplane agent spawns
+and drives over gRPC. It lets the dashboard's query explorer run SQL against the PostgreSQL database behind a service
+link, and runs the postgres-db bash entrypoint for every other command, as worker-bridge does. **Every query explorer
+operation is a link action** of that link (a custom action of the link specification, `database-user` of `postgres-db`):
+the plugin creates it, service-api notifies the agent, the agent hands it to this worker, and the worker reports on the
+action itself. No catalog specification, entity or execution is involved. The link action flow and the sealed results
+are the same as the S3 browser worker's.
 
-It answers two routes and nothing else:
+It answers three routes, tried in order:
 
 | Route ([`src/plugin.ts`](src/plugin.ts)) | Takes | Does |
 |---|---|---|
 | `read-action` ([`src/readAction.ts`](src/readAction.ts)) | a link action whose `specification.slug` is `describe-database` or `run-query`, with an `id` and a `link.id` | reads the database READ ONLY and stores the answer on the action, **sealed** to the requester |
-| `run-statement` ([`src/statement.ts`](src/statement.ts)) | a link action whose `specification.slug` is `run-statement` | runs one write, committed, and stores what it did (never rows) |
+| `run-statement` ([`src/statement.ts`](src/statement.ts)) | a link action whose `specification.slug` is `run-statement`, with an `id` and a `link.id` | runs one write, committed, and stores what it did (never rows) |
+| `execute` ([`src/bridge.ts`](src/bridge.ts)) | everything else: the postgres-db service and link actions, any other command | the **postgres-db bash entrypoint**, run exactly as worker-bridge v2.0.7 runs it ([The bash route](#the-bash-route)) |
 
-Any other payload is refused by the SDK (`UNKNOWN_ACTION`). What reaches the agent (the route's stdout) is a summary:
-`{ action_id, status: success | failed | ignored, code?, message }`, never the statement, the rows or the database's words.
+The first two run only on a worker with a connection resolver (`SQL_BROWSER_RESOLVER`, see
+[Two pins of one image](#two-pins-of-one-image)); a worker without one answers them `ignored`
+(`SQL_BROWSER_NOT_CONFIGURED`) without a single request, and they never reach bash. What reaches the agent from them (the
+route's stdout) is a summary: `{ action_id, status: success | failed | ignored, code?, message }`, never the statement,
+the rows or the database's words.
 
 ```
-src/index.ts       environment → resolver → createWorker → main (describe, exec or gRPC serve)
-src/plugin.ts      definePlugin: the two routes
+src/index.ts       environment → resolver (or none) → createWorker → main (describe, exec or gRPC serve)
+src/plugin.ts      definePlugin: the three routes; keeps the delivered document for the bash route
+src/bridge.ts      the bash entrypoint: worker-bridge's command line, environment and answer
 src/readAction.ts  describe-database and run-query: verify, claim, authz, run, seal, report
 src/statement.ts   run-statement: verify, claim (with settle), authz, run, report
 src/seal.ts        sealed results v1 (X25519 + HKDF-SHA256 + AES-256-GCM)
@@ -29,8 +36,53 @@ src/platform.ts    nullplatform: the link action (GET, PATCH), the link, its act
 src/connection.ts  THE SEAM: resolveConnection(link) → { host, port, database, user, password, ssl }
 src/postgres.ts    PostgreSQL: the read-only transaction, the row and size caps, the errors
 src/cells.ts       what a value becomes in JSON, and type names
+test/fixtures/     a stand-in bash entrypoint for the bash route's tests
 dev/               the local database (setup.sh, seed.sql), a local runner (run.ts) and a local platform (serve.ts)
 ```
+
+## The bash route
+
+For every command that is not one of the query explorer's link actions, [`src/bridge.ts`](src/bridge.ts) does what
+worker-bridge v2.0.7 (nullplatform/worker-bridge `src/index.ts`) does:
+
+- runs `bash $NP_SCOPE_ENTRYPOINT --service-path=$NP_SERVICE_PATH`, plus one `--overrides-path=<path>` per entry of the
+  comma-separated `NP_OVERRIDES_PATH` (defaults `/app/entrypoint`, `/app`, none; the image sets the first two to
+  `postgres-db/entrypoint/entrypoint` and `postgres-db` under `/app/pkg`);
+- with the worker's environment as it started, plus `NP_ACTION_CONTEXT` = the delivered document (the
+  `{ "notification": … }` wrapper and anything beside it, re-serialized from the parsed JSON: same JSON, not
+  necessarily the same bytes; a shell's single quotes around it are already gone);
+- no timeout and no cancellation;
+- mirrors the entrypoint's stdout and stderr to the worker's own (to stderr only in exec mode, where stdout is the answer);
+- answers `{ exitCode, stdout, stderr }` on exit 0. Over gRPC that is the bridge's result: `success: true`, that JSON as
+  `data`, empty `error`/`error_code`, `exit_code: 0`, nothing streamed (`test/grpc.test.ts`).
+
+Where the SDK (0.4.0) shapes the answer (its gRPC failure carries no data):
+
+| Case | Answer |
+|---|---|
+| exit ≠ 0 | `success: false`, no `data`, `error` = last 4000 chars of stderr (else stdout, else `entrypoint exited N`), `exit_code: 1`, `error_code: ENTRYPOINT_FAILED`; stdout and stderr streamed as output events, so the agent's `stdOut`/`stdErr` still carry them |
+| `Capabilities` | always `action` (the agent only logs it) |
+| `--describe` | the SDK's manifest (`name`, `slug`, `version`, `components: []`, `runs`) plus the bridge's `command_types` and `agent` |
+| a payload that is not a JSON object | refused by the SDK (`MISSING_CONTEXT`); the agent only sends JSON objects (it parses the action context first) |
+
+`NP_PACKAGE_NAME` (default `worker`; the image sets `postgres-db`) and `NP_PACKAGE_VERSION` (default `0.0.0`) name the
+package.
+
+## Two pins of one image
+
+The service and the query explorer share the image `public.ecr.aws/nullplatform/services/postgresql-k8s`. An agent that
+runs both pins it twice, as two workers with their own settings:
+
+| Pin | Settings | Runs |
+|---|---|---|
+| the service's (provisioner) | no `SQL_BROWSER_*` setting | the postgres-db service and link actions, through bash. The query explorer's three actions are left alone (`ignored`, `SQL_BROWSER_NOT_CONFIGURED`): no request, no bash |
+| the query explorer's | `SQL_BROWSER_RESOLVER=postgres-db`, and an API key that can read link secrets | the three link actions. Anything else its channel delivers runs bash, as on the service's pin |
+
+Each pin gets its commands from its own agent channel: the query explorer's filters `specification.slug` in
+`describe-database`, `run-query` and `run-statement`, and the service's excludes them (see
+[Attaching it to nullplatform](#attaching-it-to-nullplatform)). One of the three that reaches the service's pin is
+left alone there; a command that reaches the query explorer's pin and is not one of the three runs bash with that pin's
+identity, so its channel routes nothing else to it.
 
 ## Flow
 
@@ -237,7 +289,7 @@ connection; there is no pool). Use a role with `CONNECT`, `USAGE` and `SELECT` o
 ## Where the connection comes from: a seam, two resolvers
 
 The routes call `resolveConnection(link) → { host, port, database, user, password, ssl }`
-([`src/connection.ts`](src/connection.ts)). Exactly one resolver is configured:
+([`src/connection.ts`](src/connection.ts)). At most one resolver is configured:
 
 - `SQL_BROWSER_RESOLVER=postgres-db` — links of the in-cluster PostgreSQL service: specification `postgres-db` (a copy
   registered from this repository) or `np-postgres-db` (the published package). The
@@ -247,20 +299,24 @@ The routes call `resolveConnection(link) → { host, port, database, user, passw
 - `SQL_BROWSER_DEV_DATABASE_URL=postgresql://user:password@host[:port]/database[?sslmode=disable|verify-full]` — when
   set, **every link resolves to that one database**. The action is still verified; the link does not choose the
   database. Never in a customer organization; the worker logs a warning at startup.
-- With neither, or both, **the worker refuses to start** (exit 1, a message on stderr), whatever it was started for.
+- With neither, the worker is not the query explorer's: it starts, runs bash for every other command, and answers the
+  three actions `ignored` (`SQL_BROWSER_NOT_CONFIGURED`) without a request, leaving them to the worker that runs them.
+- With both, or a resolver name it does not have, or a development URL it cannot read, **the worker refuses to start**
+  (exit 1, a message on stderr), whatever it was started for.
 
 ## Environment
 
 | Variable | Meaning |
 |---|---|
-| `NP_API_KEY`, `NP_API_URL` | injected by the agent at spawn; the worker reads and reports on link actions, reads links, their action specifications and authz with them |
-| `NP_PACKAGE_NAME`, `NP_PACKAGE_VERSION` | the package's name (default `sql-browser`) and version |
-| `SQL_BROWSER_RESOLVER` | `postgres-db`: the connection is read from the link and its service |
+| `NP_API_KEY`, `NP_API_URL` | injected by the agent at spawn; the worker reads and reports on link actions, reads links, their action specifications and authz with them (bash gets them too) |
+| `NP_SCOPE_ENTRYPOINT`, `NP_SERVICE_PATH`, `NP_OVERRIDES_PATH` | the bash route's entrypoint, `--service-path` and `--overrides-path`s (the image sets the first two) |
+| `NP_PACKAGE_NAME`, `NP_PACKAGE_VERSION`, `NP_COMMAND_TYPES`, `NP_AGENT_SOURCES` | the package's name (default `worker`; the image sets `postgres-db`) and version; the bridge's manifest fields, printed by `--describe` |
+| `SQL_BROWSER_RESOLVER` | `postgres-db`: the connection is read from the link and its service. **Unset (and no development URL): this worker does not run the query explorer and leaves the three actions alone** |
 | `SQL_BROWSER_DEV_DATABASE_URL` | development resolver: the one database every link opens |
-| `SQL_BROWSER_STATEMENT_TIMEOUT_MS` | `statement_timeout` of each request, default 10000 |
-| `SQL_BROWSER_CONNECT_TIMEOUT_MS` | how long opening the connection may take, default 3000 |
+| `SQL_BROWSER_STATEMENT_TIMEOUT_MS` | `statement_timeout` of each request, default 10000 (read only with a resolver) |
+| `SQL_BROWSER_CONNECT_TIMEOUT_MS` | how long opening the connection may take, default 3000 (read only with a resolver) |
 
-The agent's key reads the action and PATCHes it (service-api asks `service:action:write` for a PATCH), reads the link
+On the query explorer's pin, the agent's key reads the action and PATCHes it (service-api asks `service:action:write` for a PATCH), reads the link
 (and its secrets, for `postgres-db`), the link specification's action specifications, and `/authz`.
 
 ## Develop
@@ -308,16 +364,20 @@ with `?plugin=<the plugin's origin>&service=postgres-db&api=http://127.0.0.1:554
 
 ## Attaching it to nullplatform
 
-1. **An image whose entrypoint is the worker** (`Dockerfile`: `bun build --compile`). The controlplane agent spawns it,
-   dials it over gRPC and injects `NP_API_KEY`/`NP_API_URL`; exec'd with `NP_ACTION_CONTEXT` instead, it answers that
-   one document on stdout. Locally: `docker build -t sql-browser .` from this folder. The release does not build or
-   publish this image yet: it is not the service's image (`../Dockerfile`), which runs worker-bridge.
+1. **The service's image** ([`../Dockerfile`](../Dockerfile): the worker compiled with `bun build --compile` on top of
+   worker-bridge's runtime, whose `ENTRYPOINT ["worker"]` now starts it). The controlplane agent spawns it, dials it over
+   gRPC and injects `NP_API_KEY`/`NP_API_URL`; exec'd with `NP_ACTION_CONTEXT` instead, it answers that one document on
+   stdout. Every release publishes it to `public.ecr.aws/nullplatform/services/postgresql-k8s` with the release tag, and
+   every push to a pull request as `beta/services/postgresql-k8s:test-<branch>-<short sha>`. Locally:
+   `docker build -t postgresql-k8s .` from the repository root. Pin it twice, as in
+   [Two pins of one image](#two-pins-of-one-image).
 2. **The three action specifications** of [`postgres-db/specs/links/database-user/actions/`](../postgres-db/specs/links/database-user/actions) on the link
    specification (`database-user` of `postgres-db`). The publish stack (`postgres-db/publish`) does not register
    link action specifications yet (tofu-modules' `service_package_publish` publishes only service actions): they are
    created with `POST /link_specification/{id}/action_specification`.
 3. **An agent channel** on source `service` whose filter routes `specification.slug` in `run-statement`, `run-query`,
-   `describe-database` to the agent that runs this image; any other channel of those links excludes them.
+   `describe-database` to the query explorer's pin (`SQL_BROWSER_RESOLVER` set); the service's own channel excludes
+   them (`specification.slug` `$nin` them).
 
 ## Known limits
 
@@ -334,5 +394,9 @@ with `?plugin=<the plugin's origin>&service=postgres-db&api=http://127.0.0.1:554
 - **Type names are `typname`** (`int4`, `_text`, `varchar`), in both reads.
 - **`sql` length** is counted in UTF-16 units by the worker and in code points by a JSON Schema validator.
 - **No pool, no concurrency limit** in the worker: one connection per request.
+- **The bash route acts on the envelope as delivered.** Give `agent:run_command` on this agent only to whoever manages
+  every service and link it handles, as with worker-bridge.
+- **The query explorer's pin runs bash too.** Its channel decides what it gets; a command routed to it that is not one
+  of the three runs the service's entrypoint with that pin's identity.
 - **Only the in-cluster `postgres-db` service has a resolver**; the RDS and Aurora services need their own resolver and
   TLS.

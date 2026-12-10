@@ -1,28 +1,47 @@
 import { describe, expect, test } from "bun:test";
 import { type Logger, handle, noopTracing, recordingPlatform } from "@nullplatform/plugin";
+import { type EntrypointRun, bridgeConfigOf } from "../src/bridge";
 import { PlatformError } from "../src/platform";
-import { createWorker } from "../src/plugin";
-import type { ReadOutcome } from "../src/readAction";
-import type { StatementOutcome } from "../src/statement";
+import { NOT_CONFIGURED, createWorker, leaveAlone } from "../src/plugin";
+import type { ReadActionHandler, ReadOutcome } from "../src/readAction";
+import type { StatementHandler, StatementOutcome } from "../src/statement";
 
-// Which payloads the worker answers, through the SDK's own transport (`handle`, what exec runs):
-// the read actions and run-statement of a link, and nothing else.
+// Which route answers what, through the SDK's own transport (`handle`, what exec runs): the query
+// explorer's three link actions are the worker's; everything else is bash's, with NP_ACTION_CONTEXT
+// the document as delivered.
 
-function setup({ read = async (payload: Record<string, unknown>): Promise<ReadOutcome> => ({ action_id: String(payload.id), status: "success", message: "stub" }) } = {}) {
+const ENV = { NP_SCOPE_ENTRYPOINT: "/app/pkg/postgres-db/entrypoint/entrypoint", NP_SERVICE_PATH: "/app/pkg/postgres-db", NP_API_KEY: "agent-key", HOME: "/home/app" };
+const THREE = ["describe-database", "run-query", "run-statement"];
+
+interface Setup {
+  read?: ReadActionHandler;
+  statement?: StatementHandler;
+  exitCode?: number;
+}
+
+function setup({ read = async (payload): Promise<ReadOutcome> => ({ action_id: String(payload.id), status: "success", message: "stub" }), statement = async (payload): Promise<StatementOutcome> => ({ action_id: String(payload.id), status: "success", message: "stub" }), exitCode = 0 }: Setup = {}) {
   const reads: Array<Record<string, unknown>> = [];
   const statements: Array<Record<string, unknown>> = [];
+  const spawned: Array<{ argv: string[]; env: Record<string, string | undefined> }> = [];
   const logged: string[] = [];
+  const spawn = async (argv: string[], env: Record<string, string | undefined>): Promise<EntrypointRun> => {
+    spawned.push({ argv, env });
+    return { exitCode, stdout: exitCode === 0 ? '{"ok":true}\n' : "partial\n", stderr: exitCode === 0 ? "" : "boom\n" };
+  };
   const worker = createWorker({
-    package: { name: "sql-browser", version: "1.2.3" },
+    package: { name: "postgres-db", version: "1.2.3" },
+    sources: ["service", "telemetry"],
+    commandTypes: ["scope", "service", "action"],
     read: async (payload) => (reads.push(payload), read(payload)),
-    statement: async (payload): Promise<StatementOutcome> => (statements.push(payload), { action_id: String(payload.id), status: "success", message: "stub" }),
+    statement: async (payload) => (statements.push(payload), statement(payload)),
+    bridge: { ...bridgeConfigOf(ENV), spawn, mirror: { stdout: () => {}, stderr: () => {} } },
   });
   const log: Logger = { debug: () => {}, info: (m) => void logged.push(`info ${m}`), warn: (m) => void logged.push(`warn ${m}`), error: (m) => void logged.push(`error ${m}`) };
   const answer = async (document: unknown) => {
-    const { output, success } = await handle(worker, JSON.stringify(document), { log, fetch: recordingPlatform().fetch, tracing: noopTracing });
+    const { output, success } = await handle(worker, typeof document === "string" ? document : JSON.stringify(document), { log, fetch: recordingPlatform().fetch, tracing: noopTracing });
     return { success, output: JSON.parse(output) };
   };
-  return { worker, answer, reads, statements, logged };
+  return { worker, answer, reads, statements, spawned, logged };
 }
 
 /** A link action's notification, as the agent delivers it: `{ notification: <the action's context> }`. */
@@ -30,9 +49,9 @@ const linkAction = (slug: string, extra: Record<string, unknown> = {}) => ({
   notification: { id: "act-1", action: "service:action:create", slug, status: "pending", type: "custom", parameters: { reply_key: "k" }, specification: { id: "as-1", slug }, link: { id: "lnk-1", specification: { id: "ls-1", slug: "database-user" } }, service: { id: "svc-1" }, ...extra },
 });
 
-describe("routing", () => {
-  test("describe-database and run-query go to the read route: its summary on stdout", async () => {
-    const { answer, reads, statements } = setup();
+describe("routing: the query explorer's link actions", () => {
+  test("describe-database and run-query go to the read route: its summary on stdout; bash never runs", async () => {
+    const { answer, reads, statements, spawned } = setup();
     for (const slug of ["describe-database", "run-query"]) {
       const { success, output } = await answer(linkAction(slug));
       expect(success).toBe(true);
@@ -40,49 +59,93 @@ describe("routing", () => {
     }
     expect(reads.map((payload) => (payload.specification as { slug: string }).slug)).toEqual(["describe-database", "run-query"]);
     expect(statements).toEqual([]);
+    expect(spawned).toEqual([]);
   });
 
-  test("run-statement goes to the statement route", async () => {
-    const { answer, reads, statements } = setup();
+  test("run-statement goes to the statement route; bash never runs", async () => {
+    const { answer, reads, statements, spawned } = setup();
     const { success } = await answer(linkAction("run-statement"));
     expect(success).toBe(true);
     expect(statements).toHaveLength(1);
     expect(reads).toEqual([]);
+    expect(spawned).toEqual([]);
   });
 
-  test("anything else is nobody's: the SDK refuses it and no handler runs", async () => {
-    const documents: unknown[] = [
-      linkAction("delete-object"),
-      linkAction("run-query", { id: undefined }),
-      linkAction("run-query", { link: undefined }),
-      { notification: { id: "exec-1", action: "catalog:action:create", slug: "run-query", input: { link_id: "lnk-1" }, specification: { slug: "sql_browser" } } },
-      { notification: { action: "link:action:create", slug: "create-link", link: { id: "lnk-1" } } },
-      { action: "run-query", link_id: "lnk-1", sql: "select 1" },
-    ];
-    for (const document of documents) {
-      const { answer, reads, statements } = setup();
-      const { success, output } = await answer(document);
-      expect(success).toBe(false);
-      expect(output).toMatchObject({ success: false, errorCode: "UNKNOWN_ACTION" });
-      expect(reads).toEqual([]);
-      expect(statements).toEqual([]);
+  test("without a connection resolver (leaveAlone) the three are left alone: ignored, never bash's", async () => {
+    const { answer, spawned } = setup({ read: leaveAlone, statement: leaveAlone });
+    for (const slug of THREE) {
+      const { success, output } = await answer(linkAction(slug));
+      expect(success).toBe(true);
+      expect(JSON.parse(output.data.stdout)).toEqual({ action_id: "act-1", status: "ignored", code: NOT_CONFIGURED, message: expect.stringContaining("SQL_BROWSER_RESOLVER") });
     }
+    expect(spawned).toEqual([]);
   });
 
-  test("a handler that throws fails the command (the SDK's EXECUTION_ERROR) with its message", async () => {
+  test("a handler that throws fails the command (the SDK's EXECUTION_ERROR) with its message; bash still never runs", async () => {
     const broken = setup({ read: async () => Promise.reject(new PlatformError("NP_API_KEY is not set on this worker; the agent injects it at spawn", 500, "NO_CREDENTIALS")) });
     const { success, output } = await broken.answer(linkAction("run-query"));
     expect(success).toBe(false);
     expect(output).toEqual({ success: false, error: "NP_API_KEY is not set on this worker; the agent injects it at spawn", errorCode: "EXECUTION_ERROR" });
+    expect(broken.spawned).toEqual([]);
+  });
+});
+
+describe("routing: everything else runs bash as worker-bridge does", () => {
+  const documents: Array<[string, unknown]> = [
+    ["a service action", { notification: { action: "service:action:create", slug: "create-database", type: "create", service: { id: "svc-1", specification: { slug: "postgres-db" } }, parameters: { size: "small" } } }],
+    ["a link action", { notification: { action: "link:action:create", slug: "create-database-user", type: "create", service: { id: "svc-1" }, link: { id: "lnk-1", attributes: { access: "read" } } } }],
+    ["a custom link action of the service's own", linkAction("run-ddl-query")],
+    ["another custom link action", linkAction("delete-object")],
+    ["a query explorer slug without an action id", linkAction("run-query", { id: undefined })],
+    ["a query explorer slug without a link", linkAction("run-query", { link: undefined })],
+    ["an action whose own slug, not its specification's, is the query explorer's", { notification: { id: "act-1", action: "service:action:create", slug: "run-query", specification: { slug: "database-user" }, link: { id: "lnk-1" } } }],
+    // A catalog action is not a link action: bash gets it, as any unknown command.
+    ["a catalog action", { notification: { id: "exec-1", action: "catalog:action:create", slug: "run-query", input: { link_id: "lnk-1" }, specification: { slug: "sql_browser" } } }],
+    ["a bare command", { action: "run-query", link_id: "lnk-1", sql: "select 1" }],
+    ["an unknown command", { notification: { action: "telemetry:metric:list", whatever: [1, 2.5, "x", null] } }],
+  ];
+
+  for (const [name, document] of documents) {
+    test(`${name}: bash with the bridge's command line, environment and NP_ACTION_CONTEXT`, async () => {
+      const { answer, spawned, reads, statements } = setup();
+      const { success, output } = await answer(document);
+      expect(success).toBe(true);
+      expect(output).toEqual({ success: true, data: { exitCode: 0, stdout: '{"ok":true}\n', stderr: "" } });
+      expect(reads).toEqual([]);
+      expect(statements).toEqual([]);
+      expect(spawned).toHaveLength(1);
+      expect(spawned[0]!.argv).toEqual(["bash", ENV.NP_SCOPE_ENTRYPOINT, `--service-path=${ENV.NP_SERVICE_PATH}`]);
+      expect(spawned[0]!.env).toEqual({ ...ENV, NP_ACTION_CONTEXT: JSON.stringify(document) });
+    });
+  }
+
+  test("NP_ACTION_CONTEXT is the whole document: the notification wrapper and its siblings, not the unwrapped payload", async () => {
+    const { answer, spawned } = setup();
+    const document = { notification: { action: "service:action:create", id: 1 }, sibling: { kept: true } };
+    await answer(document);
+    expect(JSON.parse(spawned[0]!.env.NP_ACTION_CONTEXT!)).toEqual(document);
+    // A document the shell left single-quoted (as the service channel's '${NOTIFICATION_CONTEXT}') arrives unquoted.
+    await answer(`'${JSON.stringify(document)}'`);
+    expect(JSON.parse(spawned[1]!.env.NP_ACTION_CONTEXT!)).toEqual(document);
+  });
+
+  test("a non-zero exit fails the command with the bridge's error text", async () => {
+    const { answer, logged } = setup({ exitCode: 3 });
+    const { success, output } = await answer({ notification: { action: "service:action:create" } });
+    expect(success).toBe(false);
+    expect(output).toEqual({ success: false, error: "boom\n", errorCode: "ENTRYPOINT_FAILED" });
+    expect(logged.slice(0, 2)).toEqual(["info partial\n", "warn boom\n"]);
   });
 });
 
 describe("describe", () => {
-  test("the package and its two routes; it registers nothing of its own", () => {
+  test("the package, its agent channel's selector and sources, and the bridge's command types", () => {
     const { worker } = setup();
     const manifest = worker.manifest();
-    expect(manifest).toMatchObject({ name: "sql-browser", slug: "sql-browser", version: "1.2.3" });
+    // worker-bridge's manifest is { name, version, command_types, agent: { selector, sources } }.
+    expect(manifest).toMatchObject({ name: "postgres-db", slug: "postgres-db", version: "1.2.3", command_types: ["scope", "service", "action"], agent: { selector: { package: "postgres-db" }, sources: ["service", "telemetry"] } });
+    // As the bridge's, it registers no channel of its own: the service's tofu module manages it.
     expect(manifest.components).toEqual([]);
-    expect(worker.routes.map((route) => route.name)).toEqual(["read-action", "run-statement"]);
+    expect(worker.routes.map((route) => route.name)).toEqual(["read-action", "run-statement", "execute"]);
   });
 });
