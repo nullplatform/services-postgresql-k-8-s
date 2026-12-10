@@ -1,16 +1,13 @@
 name: worker
 
-# The query explorer's worker (worker/): tests, typecheck and lint, on every pull request that touches
-# it or the link action specifications it answers. It is its own image (worker/Dockerfile), not the
-# service's: the release does not build it yet.
+# The image's worker (worker/): tests, typecheck and lint. Runs on every pull request, and gates
+# the release (release.yml calls it before publishing the image): the root Dockerfile compiles it
+# into the service's image, where it runs the query explorer's link actions and hands every other
+# command to the bash entrypoint.
 on:
   pull_request:
     branches:
       - main
-    paths:
-      - "worker/**"
-      - "postgres-db/specs/links/database-user/actions/**"
-      - ".github/workflows/worker.yml"
   workflow_call:
 
 permissions:
