@@ -389,6 +389,49 @@ describe("read actions: one run reports", () => {
   });
 });
 
+describe("read actions: at most once", () => {
+  test("a read that ran, set back to pending (its claim nulled or not): left alone with ACTION_ALREADY_RUN, as it is, run once", async () => {
+    for (const rearm of [{}, { claim: null }]) {
+      const { handler, payload, stored, reports, ran } = setup();
+      expect(await handler(payload)).toMatchObject({ status: "success" });
+      const rearmed = { ...structuredClone(stored), status: "pending", results: { ...structuredClone(stored.results), ...rearm } };
+      Object.assign(stored, structuredClone(rearmed));
+      const reported = reports.length;
+      expect(await handler(payload)).toMatchObject({ status: "ignored", code: "ACTION_ALREADY_RUN" });
+      expect(stored).toEqual(rearmed);
+      expect(reports).toHaveLength(reported);
+      expect(ran).toHaveLength(1);
+    }
+  });
+
+  test("a read that ran, set back to pending with another reply key: nothing sealed to the new key", async () => {
+    const { handler, payload, stored, open, ran } = setup({ specification_id: "as-describe" });
+    const describePayload = { ...payload, specification: { id: "as-describe", slug: "describe-database" } };
+    expect(await handler(describePayload)).toMatchObject({ status: "success" });
+    const sealed = stored.results!.sealed;
+    const other = createReplyKey();
+    stored.status = "pending";
+    stored.parameters = { reply_key: other.replyKey };
+    expect(await handler(describePayload)).toMatchObject({ status: "ignored", code: "ACTION_ALREADY_RUN" });
+    expect(stored.status).toBe("pending");
+    expect(stored.results!.sealed).toEqual(sealed);
+    expect(open()).toMatchObject({ ok: true });
+    expect(ran).toHaveLength(1);
+  });
+
+  test("a refused read, set back to pending with valid parameters: left alone as it is, never run", async () => {
+    const { handler, payload, stored, reports, ran, asked, client } = setup({ parameters: { sql: "   ", reply_key: createReplyKey().replyKey } });
+    expect(await handler(payload)).toMatchObject({ status: "failed", code: "BAD_REQUEST" });
+    const rearmed = { ...structuredClone(stored), status: "pending", parameters: { sql: SQL, limit: 50, reply_key: client.replyKey } };
+    Object.assign(stored, structuredClone(rearmed));
+    expect(await handler(payload)).toMatchObject({ status: "ignored", code: "ACTION_ALREADY_RUN" });
+    expect(stored).toEqual(rearmed);
+    expect(reports).toHaveLength(1);
+    expect(ran).toEqual([]);
+    expect(asked).toEqual([]);
+  });
+});
+
 describe("read actions: nothing in clear", () => {
   test("no statement, row, schema or database text in the results, the messages, the log or the outcome", async () => {
     const outcomes: unknown[] = [];

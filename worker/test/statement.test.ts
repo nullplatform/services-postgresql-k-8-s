@@ -61,7 +61,7 @@ function setup(action: Partial<LinkAction> & { parameters?: Record<string, unkno
   const { database, ran } = fakeDatabase(options);
   const logged: string[] = [];
   const handler = createStatementHandler({ platform: api.platform, database, resolveConnection: async () => CONNECTION, log: (text) => void logged.push(text), claimSettleMs: 0, reportRetryMs: [0, 0, 0] });
-  return { handler, payload: PAYLOAD, ran, logged, ...api };
+  return { handler, payload: PAYLOAD, database, ran, logged, ...api };
 }
 
 describe("run-statement", () => {
@@ -188,6 +188,39 @@ describe("run-statement", () => {
       };
       expect(await handler(payload)).toMatchObject({ status: "ignored", message: "action act-1 was taken by another run" });
       expect(ran).toEqual([]);
+    });
+  });
+
+  describe("at most once", () => {
+    /** A fresh worker on the same service-api: what a restart or another replica sees. */
+    const restarted = (api: ReturnType<typeof setup>) => createStatementHandler({ platform: api.platform, database: api.database, resolveConnection: async () => CONNECTION, log: () => {}, claimSettleMs: 0, reportRetryMs: [0, 0, 0] });
+
+    test("a statement that ran, set back to pending (its claim nulled or not): left alone with ACTION_ALREADY_RUN, as it is, committed once", async () => {
+      for (const rearm of [{}, { claim: null }]) {
+        const env = setup({ parameters: { sql: "delete from t", kind: "destructive" } });
+        expect((await env.handler(env.payload)).status).toBe("success");
+        const rearmed = { ...structuredClone(env.stored), status: "pending", results: { ...structuredClone(env.stored.results), ...rearm } };
+        Object.assign(env.stored, structuredClone(rearmed));
+        const reported = env.reports.length;
+        const again = await restarted(env)(env.payload);
+        expect(again).toMatchObject({ status: "ignored", message: expect.stringContaining("ACTION_ALREADY_RUN") });
+        expect(env.stored).toEqual(rearmed);
+        expect(env.reports).toHaveLength(reported);
+        expect(env.ran).toHaveLength(1);
+      }
+    });
+
+    test("a refused statement, set back to pending with a matching kind: left alone as it is, never run", async () => {
+      const env = setup({ parameters: { sql: "delete from t", kind: "write" } });
+      expect((await env.handler(env.payload)).status).toBe("failed");
+      expect(env.stored.results).toMatchObject({ error: { code: "KIND_MISMATCH" } });
+      const rearmed = { ...structuredClone(env.stored), status: "pending", parameters: { sql: "delete from t", kind: "destructive" } };
+      Object.assign(env.stored, structuredClone(rearmed));
+      expect(await restarted(env)(env.payload)).toMatchObject({ status: "ignored", message: expect.stringContaining("ACTION_ALREADY_RUN") });
+      expect(env.stored).toEqual(rearmed);
+      expect(env.reports).toHaveLength(1);
+      expect(env.ran).toEqual([]);
+      expect(env.asked).toEqual([]);
     });
   });
 

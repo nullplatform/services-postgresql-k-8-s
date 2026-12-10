@@ -117,7 +117,8 @@ Not sealed (`src/statement.ts`): the declared `kind` is checked against the stat
 when it declares less than it does), the creator needs `service:link:read` **and** `service:link:write`, the action is
 claimed with a token that is read back after 1 s (two deliveries do not both commit), and the results say what the
 statement did: `{ command, rows_affected, row_count, truncated, elapsed_ms }` or `{ error: { code, message } }` with a
-message the worker wrote (the SQLSTATE class and position; never the database's words). No rows are kept.
+message the worker wrote (the SQLSTATE class and position; never the database's words). No rows are kept. Like the
+reads, it runs at most once: an action that already has results is left alone (`ACTION_ALREADY_RUN`).
 
 ## The read actions, step by step (`src/readAction.ts`)
 
@@ -129,7 +130,10 @@ message the worker wrote (the SQLSTATE class and position; never the database's 
    - `GET /link/{id}` (without secrets) names a specification (`LINK_NOT_READY`), whose action specifications
      (`GET /link_specification/{id}/action_specification`, cached 1 h) hold the action's `specification_id` as
      `describe-database` or `run-query` (`NOT_A_READ_ACTION`);
-   - the link is `active` or `updating` (`LINK_NOT_READY`).
+   - the link is `active` or `updating` (`LINK_NOT_READY`);
+   - the action has no `results` yet (`ACTION_ALREADY_RUN`). A run leaves its claim, or a refusal, in `results`, and
+     service-api merges results key by key, so no later PATCH removes them: an action that ran and was set back to
+     `pending` is never run again, and nothing is sealed to a new `reply_key`.
 3. **Refused before the claim**, the same way by any run: the action fails with `results.error.code` only.
    - `BAD_REQUEST`: parameters outside the specification (`src/protocol.ts`, the same rules as the schema), or a
      `reply_key` that is not one canonical 32-byte X25519 public key or is a low-order point (`src/seal.ts`).
@@ -151,7 +155,7 @@ message the worker wrote (the SQLSTATE class and position; never the database's 
 
 | Code | Where | When |
 |---|---|---|
-| `ACTION_NOT_PENDING`, `NOT_A_READ_ACTION`, `LINK_NOT_READY`, `LINK_NOT_FOUND`, `NOT_FOUND`, `NO_CREDENTIALS`, `ALREADY_TAKEN`, `CLAIM_LOST` | agent summary only | left alone (`ignored`) |
+| `ACTION_NOT_PENDING`, `ACTION_ALREADY_RUN`, `NOT_A_READ_ACTION`, `LINK_NOT_READY`, `LINK_NOT_FOUND`, `NOT_FOUND`, `NO_CREDENTIALS`, `ALREADY_TAKEN`, `CLAIM_LOST` | agent summary only | left alone (`ignored`) |
 | `BAD_REQUEST` | `results.error.code` | parameters or reply key refused, before the claim |
 | `LINK_ACCESS_DENIED` | `results.error.code` | no creator (before the claim), or the creator lacks `service:link:read` |
 | `PERMISSION_CHECK_FAILED` | `results.error.code` | `/authz` could not be asked |

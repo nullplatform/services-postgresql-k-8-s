@@ -69,7 +69,7 @@ interface Verified {
 
 /**
  * The action as service-api has it, bound to this link and to the run-statement specification of
- * the link's own specification, still `pending`, with a statement whose kind matches what it declares.
+ * the link's own specification, still `pending`, never run, with a statement whose kind matches what it declares.
  */
 async function verify(platform: Platform, linkId: string, actionId: string): Promise<Verified> {
   const action = await platform.getLinkAction(linkId, actionId);
@@ -79,6 +79,9 @@ async function verify(platform: Platform, linkId: string, actionId: string): Pro
   const specification = (await platform.listLinkActionSpecifications(link.specification_id)).find((spec) => spec.id === action.specification_id);
   if (specification?.slug !== STATEMENT_ACTION) throw new CommandError(`action ${actionId} is not the link's ${STATEMENT_ACTION} action`, 403, "NOT_A_STATEMENT_ACTION");
   if (link.status !== "active" && link.status !== "updating") throw new CommandError(`link ${linkId} is not active (status ${link.status ?? "unknown"})`, 409, "LINK_NOT_READY");
+  // At most once: a run leaves its claim (or a refusal) in `results`, and service-api merges results
+  // key by key, so no PATCH removes them. A `pending` action with results was set back to pending.
+  if (record(action.results) && Object.keys(action.results!).length > 0) throw new CommandError(`action ${actionId} already ran`, 409, "ACTION_ALREADY_RUN");
 
   const parameters = action.parameters ?? {};
   const sql = parameters.sql;

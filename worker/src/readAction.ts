@@ -75,7 +75,7 @@ interface Verified {
 
 /**
  * The action as service-api has it: `pending`, of the read action specification of the link's own
- * specification, on a link that is active, with valid parameters and a creator.
+ * specification, on a link that is active, never run, with valid parameters and a creator.
  */
 async function verify(platform: Platform, linkId: string, actionId: string): Promise<Verified> {
   const action = await platform.getLinkAction(linkId, actionId);
@@ -86,6 +86,9 @@ async function verify(platform: Platform, linkId: string, actionId: string): Pro
   const slug = (await platform.listLinkActionSpecifications(link.specification_id)).find((spec) => spec.id === action.specification_id)?.slug;
   if (!isReadSlug(slug)) throw new CommandError(`action ${actionId} is not one of the link's read actions (${READ_ACTIONS.join(", ")})`, 403, "NOT_A_READ_ACTION");
   if (link.status !== "active" && link.status !== "updating") throw new CommandError(`link ${linkId} is not active (status ${link.status ?? "unknown"})`, 409, "LINK_NOT_READY");
+  // At most once: a run leaves its claim (or a refusal) in `results`, and service-api merges results
+  // key by key, so no PATCH removes them. A `pending` action with results was set back to pending.
+  if (record(action.results) && Object.keys(action.results!).length > 0) throw new CommandError(`action ${actionId} already ran`, 409, "ACTION_ALREADY_RUN");
   const parameters = parseReadParameters(slug, action.parameters);
   // A key no result can be sealed to is refused now, not after the database did the work.
   checkReplyKey(parameters.replyKey);
@@ -191,7 +194,7 @@ export interface ReadActionOptions {
 export function createReadActionHandler({ platform, database, resolveConnection, log = (text: string) => console.error(text), sealMaxBytes = SEALED_MAX_BYTES }: ReadActionOptions): ReadActionHandler {
   // In this process, an action id is taken before the first await, so a second delivery while the
   // first is being checked finds it taken. Released when the run ends: by then service-api no
-  // longer has it `pending`, and that is what turns any later delivery away.
+  // longer has it `pending`, or has its results, and that is what turns any later delivery away.
   const claimed = new Set<string>();
 
   async function run(linkId: string, actionId: string): Promise<ReadOutcome> {
