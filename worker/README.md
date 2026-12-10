@@ -237,7 +237,8 @@ connection; there is no pool). Use a role with `CONNECT`, `USAGE` and `SELECT` o
 The routes call `resolveConnection(link) → { host, port, database, user, password, ssl }`
 ([`src/connection.ts`](src/connection.ts)). Exactly one resolver is configured:
 
-- `SQL_BROWSER_RESOLVER=postgres-db` — links of the in-cluster PostgreSQL service (specification `postgres-db`). The
+- `SQL_BROWSER_RESOLVER=postgres-db` — links of the in-cluster PostgreSQL service: specification `postgres-db` (a copy
+  registered from this repository) or `np-postgres-db` (the published package). The
   address comes from the service's attributes (`hostname`, `port`, `dbname`), the user from the link's (`username`
   and the secret `password`). Any other service is refused (`SERVICE_NOT_SUPPORTED`). The agent's API key needs to read
   link secrets. Plain TCP: the worker must run inside that cluster.
