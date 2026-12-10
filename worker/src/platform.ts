@@ -38,17 +38,13 @@ export interface LinkAction {
   specification_id?: string;
   parameters?: Record<string, unknown> | null;
   results?: Record<string, unknown> | null;
-  /**
-   * The user who created the action: service-api records the creating token's user, but a create
-   * body that carries `created_by` replaces it (ActionController.create spreads the body after it).
-   */
+  /** The user whose token created the action. */
   created_by?: string | null;
 }
 
 /**
- * What a worker reports on a link action (`PATCH /link/{id}/action/{id}`); `results` is merged into
- * what is stored (lodash `merge`, main-service-api ActionInstanceService.update), so a key once set is
- * never removed by a later report.
+ * What a worker reports on a link action (`PATCH /link/{id}/action/{id}`); `results` is merged deep into
+ * what is stored, so a key once set is never removed by a later report.
  */
 export interface LinkActionReport {
   status?: "in_progress" | "success" | "failed";

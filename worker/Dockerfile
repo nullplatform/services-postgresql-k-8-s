@@ -1,5 +1,5 @@
-# Local demo image of the SQL browser worker (same build as the S3 worker's, without worker-bridge:
-# this worker has a single route and no bash entrypoint). The controlplane agent runs its entrypoint.
+# Image of the SQL browser worker: the compiled worker alone, without worker-bridge (this worker has a
+# single route and no bash entrypoint). The controlplane agent runs its entrypoint.
 FROM oven/bun:1-alpine AS build
 WORKDIR /w
 COPY package.json bun.lock .npmrc ./

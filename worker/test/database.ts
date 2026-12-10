@@ -1,5 +1,5 @@
 /**
- * The POC's local database, for the integration tests: the two URLs of dev/.env (or of the
+ * The local database, for the integration tests: the two URLs of dev/.env (or of the
  * environment), and whether the database answers. When it does not, the integration suites are
  * skipped and say why; `dev/setup.sh` starts it.
  */

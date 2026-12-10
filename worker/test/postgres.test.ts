@@ -4,7 +4,7 @@ import { builtinTypeName } from "../src/cells";
 import { DEFAULT_RESULT_MAX_BYTES, DEFAULT_STATEMENT_TIMEOUT_MS, DESCRIBE_MAX_COLUMNS, DESCRIBE_MAX_TABLES, QueryError, createPostgres } from "../src/postgres";
 import { asAdmin, db, integration } from "./database";
 
-// Against the POC's own database (dev/setup.sh): `shop`, seeded by dev/seed.sql. `db.readOnly` is
+// Against the local database (dev/setup.sh): `shop`, seeded by dev/seed.sql. `db.readOnly` is
 // the role the browser connects as; `db.admin` is the superuser, used where the point is that the
 // read-only TRANSACTION refuses a write the ROLE would be allowed to make.
 

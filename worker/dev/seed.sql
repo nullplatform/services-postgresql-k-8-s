@@ -1,4 +1,4 @@
--- The POC's database: `shop`, with a read-only role for the SQL browser. Applied by dev/setup.sh
+-- The local database: `shop`, with a read-only role for the SQL browser. Applied by dev/setup.sh
 -- with psql as the container's superuser; RO_PASSWORD (the password of `browser_ro`) comes from
 -- the environment, never from this file. Everything is deterministic (no random()), so the
 -- tests can count on it. Re-applying it rebuilds the database from scratch.

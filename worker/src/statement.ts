@@ -36,7 +36,7 @@ export const STATEMENT_RESULT_ROWS = 50;
  * link's database, so it writes through the link (what the S3 browser asks `service:link:write`
  * for), and it can answer with rows (`RETURNING`), which is what run-query asks
  * `service:link:read` for. service-api checks neither: creating a link action needs only
- * `service:action:create` (main-service-api `routes/link.js`, POST /link/:linkId/action).
+ * `service:action:create` (`POST /link/{id}/action`).
  */
 export const STATEMENT_PERMISSIONS = ["service:link:read", "service:link:write"] as const;
 /** How long a claim is left to settle before it is read back; see claim(). */

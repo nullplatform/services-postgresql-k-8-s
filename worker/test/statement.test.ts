@@ -7,7 +7,7 @@ import { createStatementHandler, isStatementPayload, STATEMENT_PERMISSIONS } fro
 const LINK: Link = { id: "lnk-1", status: "active", specification_id: "ls-1", entity_nrn: "organization=1:account=2:namespace=3:application=4" };
 const SPECS = [{ id: "as-delete", slug: "delete-object" }, { id: "as-run", slug: "run-statement" }];
 const CONNECTION: DatabaseConnection = { host: "db", port: 5432, database: "shop", user: "app", password: "s3cret", ssl: false };
-const PAYLOAD = { id: "act-1", action: "service:action:update", specification: { id: "as-run", slug: "run-statement" }, link: { id: "lnk-1" }, parameters: { sql: "select 'forged'", kind: "write" } };
+const PAYLOAD = { id: "act-1", action: "service:action:update", specification: { id: "as-run", slug: "run-statement" }, link: { id: "lnk-1" }, parameters: { sql: "select 'from the notification'", kind: "write" } };
 
 interface Options {
   link?: Link;
@@ -18,8 +18,8 @@ interface Options {
 }
 
 /**
- * service-api as a fake that keeps one action: a PATCH merges results and replaces the status, as
- * ActionInstanceService.update does, and every read returns what is stored then.
+ * service-api as a fake that keeps one action: a PATCH merges results and replaces the status,
+ * and every read returns what is stored then.
  */
 function fakeServiceApi(action: Partial<LinkAction>, { link = LINK, granted = STATEMENT_PERMISSIONS }: Options = {}) {
   const stored: LinkAction = { id: "act-1", status: "pending", specification_id: "as-run", created_by: "user-7", results: {}, ...action };
@@ -115,7 +115,7 @@ describe("run-statement", () => {
     expect(ran).toHaveLength(1);
   });
 
-  // SQL-13: creating the action needs only service:action:create, so the worker asks for the link permissions itself.
+  // Creating the action needs only service:action:create, so the worker asks for the link permissions itself.
   describe("the creator's permissions on the link", () => {
     test("are asked for the user service-api recorded, at the link's NRN, before anything runs", async () => {
       const { handler, payload, asked } = setup({ parameters: { sql: "insert into t values (1)", kind: "write" } });
@@ -152,7 +152,7 @@ describe("run-statement", () => {
     });
   });
 
-  // SQL-6: the claim on service-api, not the process, decides which delivery runs the action.
+  // The claim on service-api, not the process, decides which delivery runs the action.
   describe("claiming the action", () => {
     test("two workers given the same pending action run it once", async () => {
       const api = fakeServiceApi({ parameters: { sql: "delete from t", kind: "destructive" } });
@@ -191,7 +191,7 @@ describe("run-statement", () => {
     });
   });
 
-  // SQL-10: the action's results are readable by anyone who can read the link's actions.
+  // The action's results are readable by anyone who can read the link's actions.
   describe("what the action keeps", () => {
     test("what the statement did, never the rows it returned", async () => {
       const answer = { columns: [{ name: "email", type: "text" }], rows: [["ana@example.com"]], row_count: 1, command: "INSERT", rows_affected: 1 };
@@ -209,8 +209,8 @@ describe("run-statement", () => {
         results: { error: { code: "QUERY_FAILED", message: "the database refused the statement: a data exception (a value of the wrong type or out of range) (SQLSTATE 22P02) (position 31)" } },
       });
       expect(JSON.stringify(reports)).not.toContain("4111");
-      // S16 (review 2026-12-02): the worker's log says what failed, never the database's words, which
-      // quoted a value of the statement (and the cluster's logs may be shipped elsewhere).
+      // The worker's log says what failed, never the database's words, which can quote a value of the
+      // statement (and the cluster's logs may be shipped elsewhere).
       expect(logged.join("\n")).toContain("run-statement act-1 failed: QUERY_FAILED (SQLSTATE 22P02) (position 31)");
       expect(logged.join("\n")).not.toContain("4111");
       expect(logged.join("\n")).not.toContain("s3cret");

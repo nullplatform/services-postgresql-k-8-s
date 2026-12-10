@@ -16,17 +16,17 @@ const SPECS = [
   { id: "as-run", slug: "run-statement" },
 ];
 const SPEC_OF = { "describe-database": "as-describe", "run-query": "as-query" } as const;
-// Distinctive values: any appearance of one in clear (results, messages, the log) is a leak.
+// Distinctive values: none may appear in clear (results, messages, the log).
 const PASSWORD = "s3cret-Example-0001";
-const SQL = "select secret_column from leaky_table where marker = 'needle-0001'";
+const SQL = "select secret_column from private_notes where marker = 'needle-0001'";
 const ROW_VALUE = "row-value-0002";
-const DB_WORDS = 'relation "leaky_table" does not exist';
+const DB_WORDS = 'relation "private_notes" does not exist';
 const CONNECTION: DatabaseConnection = { host: "db", port: 5432, database: "shop", user: "app", password: PASSWORD, ssl: false };
 const ANSWER: QueryResult = { columns: [{ name: "secret_column", type: "text" }], rows: [[ROW_VALUE], ["second"]], row_count: 2, truncated: false, cut_cells: [], elapsed_ms: 4, command: "SELECT" };
-const DESCRIPTION: DatabaseDescription = { engine: "postgresql", database: "shop", schemas: [{ name: "public", tables: [{ name: "leaky_table", kind: "table", columns: [{ name: "secret_column", type: "text", nullable: true }] }] }], truncated: false };
+const DESCRIPTION: DatabaseDescription = { engine: "postgresql", database: "shop", schemas: [{ name: "public", tables: [{ name: "private_notes", kind: "table", columns: [{ name: "secret_column", type: "text", nullable: true }] }] }], truncated: false };
 
 const isRecord = (x: unknown): x is Record<string, unknown> => Boolean(x) && typeof x === "object" && !Array.isArray(x);
-/** lodash `merge` as service-api applies it to results (ActionInstanceService.update): objects deep, the rest replaced. */
+/** A deep merge, as service-api applies a report's results: objects deep, the rest replaced. */
 function merge(into: Record<string, unknown>, from: Record<string, unknown>): Record<string, unknown> {
   for (const [key, value] of Object.entries(from)) into[key] = isRecord(value) && isRecord(into[key]) ? merge(into[key] as Record<string, unknown>, value) : structuredClone(value);
   return into;
@@ -86,7 +86,7 @@ function setup(action: Partial<LinkAction> & { parameters?: Record<string, unkno
   const logged: string[] = [];
   const handler = createReadActionHandler({ platform, database, resolveConnection: async () => CONNECTION, log: (text) => void logged.push(text), ...(options.sealMaxBytes ? { sealMaxBytes: options.sealMaxBytes } : {}) });
   // The envelope names the action; its parameters are not what runs (service-api's are).
-  const payload = { id: "act-1", action: "service:action:create", specification: { id: stored.specification_id, slug }, link: { id: "lnk-1" }, parameters: { sql: "select 'forged'", reply_key: "forged" } };
+  const payload = { id: "act-1", action: "service:action:create", specification: { id: stored.specification_id, slug }, link: { id: "lnk-1" }, parameters: { sql: "select 'from the notification'", reply_key: "from-the-notification" } };
   const open = (): SealedPayload => openSealed(stored.results!.sealed as Sealed, client.privateKey, "act-1");
   /** Everything a viewer of the action or the worker's log reads in clear. */
   const clear = () => JSON.stringify({ results: { ...stored.results, sealed: undefined }, messages: reports.flatMap((report) => report.messages ?? []), logged });
@@ -256,7 +256,7 @@ describe("read actions: refused or failed after the claim", () => {
       ["insert into tasks (title) values ('x')", "WRITE_STATEMENT"],
       ["delete from tasks", "DESTRUCTIVE_STATEMENT"],
       ["drop table tasks", "DESTRUCTIVE_STATEMENT"],
-      // Not a write, but it ends the application's connections: never run as a read (S1).
+      // Not a write, but it ends the application's connections: never run as a read.
       ["select pg_terminate_backend(pid) from pg_stat_activity", "DESTRUCTIVE_STATEMENT"],
     ];
     for (const [sql, code] of cases) {
@@ -284,7 +284,7 @@ describe("read actions: refused or failed after the claim", () => {
     const opened = open();
     expect(opened).toMatchObject({ ok: false, error: { status: 400, code: "QUERY_FAILED", sqlstate: "42P01", position: 27, message: expect.stringContaining(DB_WORDS) } });
     expect(JSON.stringify(opened)).not.toContain(PASSWORD);
-    expect(clear()).not.toContain("leaky_table");
+    expect(clear()).not.toContain("private_notes");
     // The log names the code, the SQLSTATE and the position, never the database's words.
     expect(logged).toContain("[sql-browser] run-query act-1 failed: QUERY_FAILED (SQLSTATE 42P01) (position 27)");
   });
@@ -392,7 +392,7 @@ describe("read actions: one run reports", () => {
 describe("read actions: nothing in clear", () => {
   test("no statement, row, schema or database text in the results, the messages, the log or the outcome", async () => {
     const outcomes: unknown[] = [];
-    const leaks = [SQL, "needle-0001", ROW_VALUE, "secret_column", "leaky_table", DB_WORDS, PASSWORD];
+    const distinctive = [SQL, "needle-0001", ROW_VALUE, "secret_column", "private_notes", DB_WORDS, PASSWORD];
     const runs = [
       setup(),
       setup({ specification_id: "as-describe" }),
@@ -405,7 +405,7 @@ describe("read actions: nothing in clear", () => {
       const slug = run.stored.specification_id === "as-describe" ? "describe-database" : "run-query";
       outcomes.push(await run.handler({ ...run.payload, specification: { id: run.stored.specification_id, slug } }));
       const seen = `${run.clear()}${JSON.stringify(outcomes.at(-1))}`;
-      for (const leak of leaks) expect(seen).not.toContain(leak);
+      for (const value of distinctive) expect(seen).not.toContain(value);
     }
   });
 });

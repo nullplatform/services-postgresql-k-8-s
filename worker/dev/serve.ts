@@ -22,7 +22,7 @@
  * plugin's reply key, as they would from service-api.
  *
  * The action specifications are the service's (actionsDir, *.json.tpl), as they are registered on the link
- * specification. "services" below is main-service-api as read on 2026-12-01 (checkout d152906).
+ * specification.
  *
  * NOT established from code, and marked `UNVERIFIED` below:
  * - what core-entities answers for an application the caller cannot read, and `GET /authz`;
@@ -67,7 +67,7 @@ const APPLICATIONS: Record<string, { name: string; access: boolean }> = {
   "57": { name: "reporting-jobs", access: true },
   "99": { name: "invoices-api", access: false },
 };
-/** Where the user holds each services permission the worker asks for: at the NRN and everything under it. */
+/** Where the user holds each permission the worker asks for: at the NRN and everything under it. */
 const GRANTS: Record<string, string[]> = {
   "service:link:read": [applicationNrn("42")],
   // run-statement asks for both; only checkout-db's application lets the user write.
@@ -99,7 +99,7 @@ const link = (id: string, name: string, status: string, entityNrn: string, dimen
   attributes: {},
   selectors: {},
 });
-/** Fields per services `linkSchema.js` (read): one link per state the explorer tells apart. */
+/** A link's fields as service-api returns them: one link per state the explorer tells apart. */
 const LINKS: Link[] = [
   // Queryable: active, on an application the user reaches, with `service:link:read`.
   link("0a6f2c1e-58c3-4f0b-9d57-1b1f6f3a4c01", "checkout-db", "active", applicationNrn("42")),
@@ -144,7 +144,7 @@ const validators = new Map<string, { parameters: ValidateFunction; results: Vali
 
 // ---- the actions ------------------------------------------------------------------------------------
 
-/** An action as services `actionSchema.js` (read) serializes it, the fields the explorer and the worker read. */
+/** An action as service-api returns it: the fields the explorer and the worker read. */
 interface Action {
   id: string;
   name: string;
@@ -165,7 +165,7 @@ const actions = new Map<string, Action>();
 const ACTIONS_KEPT = 500;
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
-/** lodash `merge` as services `ActionInstanceService.update` applies it to results: objects deep, the rest replaced. */
+/** A deep merge, as service-api applies a report's results: objects deep, the rest replaced. */
 function merge(into: Record<string, unknown>, from: Record<string, unknown>): Record<string, unknown> {
   for (const [key, value] of Object.entries(from)) into[key] = isObject(value) && isObject(into[key]) ? merge(into[key] as Record<string, unknown>, value) : structuredClone(value);
   return into;
@@ -239,7 +239,7 @@ class HttpError extends Error {
     super(message);
   }
 }
-/** services `src/error/*.js` (`@fastify/error`): code, status and message, in fastify's error body. */
+/** service-api's errors: code, status and message, in fastify's error body. */
 const servicesError = {
   validation: (message: string) => new HttpError(400, "FST_ERR_VALIDATION", "Bad Request", message),
   authorization: () => new HttpError(403, "FST_ERR_AUTHORIZATION", "Forbidden", "Authorization error, insufficient permissions to access the requested resource"),
@@ -274,8 +274,7 @@ function readableLink(request: Request, id: string): Link {
 }
 
 /**
- * services `POST /link/:linkId/action` (routes/link.js, ActionController.create,
- * ActionInstanceService.create): authorize `service:action:create` at the link's NRN, the
+ * service-api's `POST /link/{id}/action`: authorize `service:action:create` at the link's NRN, the
  * specification must be one of the link specification's, the parameters must match its schema, a
  * custom action needs an active link, and one that does not parallelize waits for the last to end.
  * The action is stored `pending`, answered, and its notification goes to the worker.
@@ -313,12 +312,12 @@ function actionOf(linkId: string, actionId: string): Action {
   return action;
 }
 
-/** services `PATCH /link/:linkId/action/:id` (ActionInstanceService.update): status replaced, results merged, messages appended. */
+/** service-api's `PATCH /link/{id}/action/{id}`: status replaced, results merged, messages appended. */
 function updateAction(action: Action, body: Record<string, unknown>): Response {
   if (body.status !== undefined) action.status = body.status as Action["status"];
   if (isObject(body.results)) action.results = merge(action.results, body.results);
   if (Array.isArray(body.messages)) action.messages.push(...body.messages);
-  // Not what services does for a custom action (it checks a results schema only for a managed one
+  // Not what service-api does for a custom action (it checks a results schema only for a managed one
   // at success); here every report is checked, so a worker that reports outside its schema shows.
   const results = validators.get(action.specification_id)!.results;
   if (!results(action.results)) console.error(`[stand-in] ${action.slug} ${action.id}: results outside the action's schema: ${ajv.errorsText(results.errors)}`);
@@ -333,7 +332,7 @@ async function route(worker: Awaited<ReturnType<typeof startPluginProcess>>, req
 
   // ---- asked by the plugin ----
   if (is("GET", /^\/link$/)) {
-    // services `linkSchema.js` (list): `{ paging, results }`.
+    // service-api's list: `{ paging, results }`.
     const offset = Number(searchParams.get("offset") ?? 0);
     const limit = Number(searchParams.get("limit") ?? 30);
     const rows = LINKS.filter((candidate) => candidate.service_id === searchParams.get("service_id"));

@@ -64,8 +64,8 @@ describe("the action specifications the service publishes", () => {
   const read = (slug: string) => JSON.parse(readFileSync(join(import.meta.dir, `../../postgres-db/specs/links/database-user/actions/${slug}.json.tpl`), "utf8"));
   const ajv = new Ajv({ strict: false });
 
-  // S12 (review 2026-12-02): with parallelize false, one write waiting for its approval blocked every
-  // other write of the link, since service-api counts a pending_create action as one in progress.
+  // With parallelize false, one write waiting for its approval would block every other write of the
+  // link, since service-api counts a pending_create action as one in progress.
   test("run-statement runs in parallel too, so a write waiting for approval does not block the link's other writes", () => {
     expect(read("run-statement")).toMatchObject({ slug: "run-statement", type: "custom", retryable: false, parallelize: true });
   });

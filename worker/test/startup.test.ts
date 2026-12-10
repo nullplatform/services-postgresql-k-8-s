@@ -8,7 +8,7 @@ import { db, integration } from "./database";
 // nowhere, and without an API key a read action is left alone before either is touched.
 
 const ENTRY = resolve(import.meta.dir, "../src/index.ts");
-// A distinctive value: any appearance of it in an output is a leak.
+// A distinctive value: no output may contain it.
 const PASSWORD = "startup-Example-0001";
 const NOWHERE = `postgresql://nobody:${PASSWORD}@127.0.0.1:1/nowhere`;
 /** A link action's notification, as the agent delivers it. */
@@ -93,7 +93,7 @@ describe("over the agent's gRPC protocol", () => {
   });
 });
 
-integration("the worker as started, against the POC's database (dev/run.ts: nullplatform is a stand-in over HTTP)", () => {
+integration("the worker as started, against the local database (dev/run.ts: nullplatform is a stand-in over HTTP)", () => {
   const dev = async (...args: string[]) => {
     const proc = Bun.spawn([process.execPath, resolve(import.meta.dir, "../dev/run.ts"), ...args], { env: { PATH: process.env.PATH ?? "", SQL_BROWSER_DEV_DATABASE_URL: db.url }, stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
