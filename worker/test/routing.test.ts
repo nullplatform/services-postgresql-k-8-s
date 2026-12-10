@@ -2,13 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { type Logger, handle, noopTracing, recordingPlatform } from "@nullplatform/plugin";
 import { type EntrypointRun, bridgeConfigOf } from "../src/bridge";
 import { PlatformError } from "../src/platform";
-import { NOT_CONFIGURED, createWorker, leaveAlone } from "../src/plugin";
-import type { ReadActionHandler, ReadOutcome } from "../src/readAction";
-import type { StatementHandler, StatementOutcome } from "../src/statement";
+import { NOT_CONFIGURED, QUERY_EXPLORER_ONLY, createWorker, leaveAlone } from "../src/plugin";
+import { type ReadActionHandler, type ReadOutcome, createReadActionHandler } from "../src/readAction";
+import { type StatementHandler, type StatementOutcome, createStatementHandler } from "../src/statement";
 
 // Which route answers what, through the SDK's own transport (`handle`, what exec runs): the query
-// explorer's three link actions are the worker's; everything else is bash's, with NP_ACTION_CONTEXT
-// the document as delivered.
+// explorer's three link actions are the worker's; on the service's pin everything else is bash's, with
+// NP_ACTION_CONTEXT the document as delivered, and on the query explorer's pin everything else is left
+// alone, bash never runs.
 
 const ENV = { NP_SCOPE_ENTRYPOINT: "/app/pkg/postgres-db/entrypoint/entrypoint", NP_SERVICE_PATH: "/app/pkg/postgres-db", NP_API_KEY: "agent-key", HOME: "/home/app" };
 const THREE = ["describe-database", "run-query", "run-statement"];
@@ -16,10 +17,11 @@ const THREE = ["describe-database", "run-query", "run-statement"];
 interface Setup {
   read?: ReadActionHandler;
   statement?: StatementHandler;
+  queryExplorer?: boolean;
   exitCode?: number;
 }
 
-function setup({ read = async (payload): Promise<ReadOutcome> => ({ action_id: String(payload.id), status: "success", message: "stub" }), statement = async (payload): Promise<StatementOutcome> => ({ action_id: String(payload.id), status: "success", message: "stub" }), exitCode = 0 }: Setup = {}) {
+function setup({ read = async (payload): Promise<ReadOutcome> => ({ action_id: String(payload.id), status: "success", message: "stub" }), statement = async (payload): Promise<StatementOutcome> => ({ action_id: String(payload.id), status: "success", message: "stub" }), queryExplorer = false, exitCode = 0 }: Setup = {}) {
   const reads: Array<Record<string, unknown>> = [];
   const statements: Array<Record<string, unknown>> = [];
   const spawned: Array<{ argv: string[]; env: Record<string, string | undefined> }> = [];
@@ -34,6 +36,7 @@ function setup({ read = async (payload): Promise<ReadOutcome> => ({ action_id: S
     commandTypes: ["scope", "service", "action"],
     read: async (payload) => (reads.push(payload), read(payload)),
     statement: async (payload) => (statements.push(payload), statement(payload)),
+    queryExplorer,
     bridge: { ...bridgeConfigOf(ENV), spawn, mirror: { stdout: () => {}, stderr: () => {} } },
   });
   const log: Logger = { debug: () => {}, info: (m) => void logged.push(`info ${m}`), warn: (m) => void logged.push(`warn ${m}`), error: (m) => void logged.push(`error ${m}`) };
@@ -48,6 +51,19 @@ function setup({ read = async (payload): Promise<ReadOutcome> => ({ action_id: S
 const linkAction = (slug: string, extra: Record<string, unknown> = {}) => ({
   notification: { id: "act-1", action: "service:action:create", slug, status: "pending", type: "custom", parameters: { reply_key: "k" }, specification: { id: "as-1", slug }, link: { id: "lnk-1", specification: { id: "ls-1", slug: "database-user" } }, service: { id: "svc-1" }, ...extra },
 });
+
+/** Commands that are not one of the three: the service's own and any other. */
+const OTHERS: Array<[string, unknown]> = [
+  ["a service action", { notification: { action: "service:action:create", slug: "create-database", type: "create", service: { id: "svc-1", specification: { slug: "postgres-db" } }, parameters: { size: "small" } } }],
+  ["a link action", { notification: { action: "link:action:create", slug: "create-database-user", type: "create", service: { id: "svc-1" }, link: { id: "lnk-1", attributes: { access: "read" } } } }],
+  ["a custom link action of the service's own", linkAction("run-ddl-query")],
+  ["another custom link action", linkAction("delete-object")],
+  ["an action whose own slug, not its specification's, is the query explorer's", { notification: { id: "act-1", action: "service:action:create", slug: "run-query", specification: { slug: "database-user" }, link: { id: "lnk-1" } } }],
+  // A catalog action is not a link action: bash gets it, as any unknown command.
+  ["a catalog action", { notification: { id: "exec-1", action: "catalog:action:create", slug: "run-query", input: { link_id: "lnk-1" }, specification: { slug: "sql_browser" } } }],
+  ["a bare command", { action: "run-query", link_id: "lnk-1", sql: "select 1" }],
+  ["an unknown command", { notification: { action: "telemetry:metric:list", whatever: [1, 2.5, "x", null] } }],
+];
 
 describe("routing: the query explorer's link actions", () => {
   test("describe-database and run-query go to the read route: its summary on stdout; bash never runs", async () => {
@@ -88,24 +104,68 @@ describe("routing: the query explorer's link actions", () => {
     expect(output).toEqual({ success: false, error: "NP_API_KEY is not set on this worker; the agent injects it at spawn", errorCode: "EXECUTION_ERROR" });
     expect(broken.spawned).toEqual([]);
   });
+
+  // Matched by `specification.slug` alone: without a valid action id or link, the route's own handler
+  // answers ignored, on either pin; none of these ever reaches bash.
+  const incomplete: Array<[string, (slug: string) => unknown]> = [
+    ["without an action id", (slug) => linkAction(slug, { id: undefined })],
+    ["with an action id that is not a string", (slug) => linkAction(slug, { id: 7 })],
+    ["without a link", (slug) => linkAction(slug, { link: undefined })],
+    ["with a null link", (slug) => linkAction(slug, { link: null })],
+    ["with a link without an id", (slug) => linkAction(slug, { link: {} })],
+  ];
+  const nowhere = { platform: {} as never, database: {} as never, resolveConnection: async () => Promise.reject(new Error("never asked")) };
+  for (const [name, document] of incomplete) {
+    test(`one of the three ${name}: ignored by its own route on both pins, never bash`, async () => {
+      const explorer = setup({ queryExplorer: true, read: createReadActionHandler({ ...nowhere, log: () => {} }), statement: createStatementHandler({ ...nowhere, log: () => {} }) });
+      const service = setup({ read: leaveAlone, statement: leaveAlone });
+      for (const slug of THREE) {
+        const answered = await explorer.answer(document(slug));
+        expect(answered.success).toBe(true);
+        expect(JSON.parse(answered.output.data.stdout)).toMatchObject({ status: "ignored", message: "the action or link id is missing or malformed" });
+        const left = await service.answer(document(slug));
+        expect(JSON.parse(left.output.data.stdout)).toMatchObject({ status: "ignored", code: NOT_CONFIGURED });
+      }
+      expect(explorer.reads).toHaveLength(2);
+      expect(explorer.statements).toHaveLength(1);
+      expect(explorer.spawned).toEqual([]);
+      expect(service.spawned).toEqual([]);
+    });
+  }
 });
 
-describe("routing: everything else runs bash as worker-bridge does", () => {
-  const documents: Array<[string, unknown]> = [
-    ["a service action", { notification: { action: "service:action:create", slug: "create-database", type: "create", service: { id: "svc-1", specification: { slug: "postgres-db" } }, parameters: { size: "small" } } }],
-    ["a link action", { notification: { action: "link:action:create", slug: "create-database-user", type: "create", service: { id: "svc-1" }, link: { id: "lnk-1", attributes: { access: "read" } } } }],
-    ["a custom link action of the service's own", linkAction("run-ddl-query")],
-    ["another custom link action", linkAction("delete-object")],
-    ["a query explorer slug without an action id", linkAction("run-query", { id: undefined })],
-    ["a query explorer slug without a link", linkAction("run-query", { link: undefined })],
-    ["an action whose own slug, not its specification's, is the query explorer's", { notification: { id: "act-1", action: "service:action:create", slug: "run-query", specification: { slug: "database-user" }, link: { id: "lnk-1" } } }],
-    // A catalog action is not a link action: bash gets it, as any unknown command.
-    ["a catalog action", { notification: { id: "exec-1", action: "catalog:action:create", slug: "run-query", input: { link_id: "lnk-1" }, specification: { slug: "sql_browser" } } }],
-    ["a bare command", { action: "run-query", link_id: "lnk-1", sql: "select 1" }],
-    ["an unknown command", { notification: { action: "telemetry:metric:list", whatever: [1, 2.5, "x", null] } }],
-  ];
+describe("routing: the query explorer's pin runs no bash", () => {
+  test("the three still go to their routes", async () => {
+    const { answer, reads, statements, spawned } = setup({ queryExplorer: true });
+    for (const slug of THREE) expect((await answer(linkAction(slug))).success).toBe(true);
+    expect(reads).toHaveLength(2);
+    expect(statements).toHaveLength(1);
+    expect(spawned).toEqual([]);
+  });
 
-  for (const [name, document] of documents) {
+  for (const [name, document] of OTHERS) {
+    test(`${name}: ignored (${QUERY_EXPLORER_ONLY}), bash never runs`, async () => {
+      const { answer, spawned, reads, statements } = setup({ queryExplorer: true });
+      const { success, output } = await answer(document);
+      expect(success).toBe(true);
+      const id = (document as { notification?: { id?: unknown } }).notification?.id;
+      expect(JSON.parse(output.data.stdout)).toEqual({ action_id: typeof id === "string" ? id : "", status: "ignored", code: QUERY_EXPLORER_ONLY, message: expect.stringContaining("SQL_BROWSER_RESOLVER") });
+      expect(reads).toEqual([]);
+      expect(statements).toEqual([]);
+      expect(spawned).toEqual([]);
+    });
+  }
+
+  test("describe: the same routes by name, the third answered without bash", () => {
+    const { worker } = setup({ queryExplorer: true });
+    expect(worker.routes.map((route) => route.name)).toEqual(["read-action", "run-statement", "execute"]);
+  });
+});
+
+
+describe("routing: on the service's pin everything else runs bash as worker-bridge does", () => {
+
+  for (const [name, document] of OTHERS) {
     test(`${name}: bash with the bridge's command line, environment and NP_ACTION_CONTEXT`, async () => {
       const { answer, spawned, reads, statements } = setup();
       const { success, output } = await answer(document);

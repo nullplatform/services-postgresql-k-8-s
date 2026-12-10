@@ -2,8 +2,8 @@ name: worker
 
 # The image's worker (worker/): tests, typecheck and lint. Runs on every pull request, and gates
 # the release (release.yml calls it before publishing the image): the root Dockerfile compiles it
-# into the service's image, where it runs the query explorer's link actions and hands every other
-# command to the bash entrypoint.
+# into the service's image, where it runs the query explorer's link actions and, on the service's
+# pin, hands every other command to the bash entrypoint.
 on:
   pull_request:
     branches:

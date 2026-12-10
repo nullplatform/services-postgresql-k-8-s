@@ -13,13 +13,15 @@ It answers three routes, tried in order:
 
 | Route ([`src/plugin.ts`](src/plugin.ts)) | Takes | Does |
 |---|---|---|
-| `read-action` ([`src/readAction.ts`](src/readAction.ts)) | a link action whose `specification.slug` is `describe-database` or `run-query`, with an `id` and a `link.id` | reads the database READ ONLY and stores the answer on the action, **sealed** to the requester |
-| `run-statement` ([`src/statement.ts`](src/statement.ts)) | a link action whose `specification.slug` is `run-statement`, with an `id` and a `link.id` | runs one write, committed, and stores what it did (never rows) |
-| `execute` ([`src/bridge.ts`](src/bridge.ts)) | everything else: the postgres-db service and link actions, any other command | the **postgres-db bash entrypoint**, run exactly as worker-bridge v2.0.7 runs it ([The bash route](#the-bash-route)) |
+| `read-action` ([`src/readAction.ts`](src/readAction.ts)) | a link action whose `specification.slug` is `describe-database` or `run-query` | reads the database READ ONLY and stores the answer on the action, **sealed** to the requester |
+| `run-statement` ([`src/statement.ts`](src/statement.ts)) | a link action whose `specification.slug` is `run-statement` | runs one write, committed, and stores what it did (never rows) |
+| `execute` ([`src/bridge.ts`](src/bridge.ts)) | everything else: the postgres-db service and link actions, any other command | on the service's pin, the **postgres-db bash entrypoint**, run exactly as worker-bridge v2.0.7 runs it ([The bash route](#the-bash-route)); on the query explorer's pin, nothing: `ignored` (`SQL_BROWSER_ONLY`) |
 
-The first two run only on a worker with a connection resolver (`SQL_BROWSER_RESOLVER`, see
-[Two pins of one image](#two-pins-of-one-image)); a worker without one answers them `ignored`
-(`SQL_BROWSER_NOT_CONFIGURED`) without a single request, and they never reach bash. What reaches the agent from them (the
+The first two match by `specification.slug` alone, and run only on a worker with a connection resolver
+(`SQL_BROWSER_RESOLVER`, see [Two pins of one image](#two-pins-of-one-image)); a worker without one answers them
+`ignored` (`SQL_BROWSER_NOT_CONFIGURED`) without a single request. One without a string `id` or a `link.id` is answered
+`ignored` by its route without a request. None of the three ever reaches bash, and a worker with a resolver runs no
+bash at all. What reaches the agent from them (the
 route's stdout) is a summary: `{ action_id, status: success | failed | ignored, code?, message }`, never the statement,
 the rows or the database's words.
 
@@ -42,7 +44,8 @@ dev/               the local database (setup.sh, seed.sql), a local runner (run.
 
 ## The bash route
 
-For every command that is not one of the query explorer's link actions, [`src/bridge.ts`](src/bridge.ts) does what
+On the service's pin (no connection resolver), for every command that is not one of the query explorer's link
+actions, [`src/bridge.ts`](src/bridge.ts) does what
 worker-bridge v2.0.7 (nullplatform/worker-bridge `src/index.ts`) does:
 
 - runs `bash $NP_SCOPE_ENTRYPOINT --service-path=$NP_SERVICE_PATH`, plus one `--overrides-path=<path>` per entry of the
@@ -76,13 +79,14 @@ runs both pins it twice, as two workers with their own settings:
 | Pin | Settings | Runs |
 |---|---|---|
 | the service's (provisioner) | no `SQL_BROWSER_*` setting | the postgres-db service and link actions, through bash. The query explorer's three actions are left alone (`ignored`, `SQL_BROWSER_NOT_CONFIGURED`): no request, no bash |
-| the query explorer's | `SQL_BROWSER_RESOLVER=postgres-db`, and an API key that can read link secrets | the three link actions. Anything else its channel delivers runs bash, as on the service's pin |
+| the query explorer's | `SQL_BROWSER_RESOLVER=postgres-db`, and an API key that can read link secrets | the three link actions, and nothing else: any other command its channel delivers is left alone (`ignored`, `SQL_BROWSER_ONLY`): no request, no bash |
 
 Each pin gets its commands from its own agent channel: the query explorer's filters `specification.slug` in
 `describe-database`, `run-query` and `run-statement`, and the service's excludes them (see
 [Attaching it to nullplatform](#attaching-it-to-nullplatform)). One of the three that reaches the service's pin is
-left alone there; a command that reaches the query explorer's pin and is not one of the three runs bash with that pin's
-identity, so its channel routes nothing else to it.
+left alone there, and any other command that reaches the query explorer's pin is left alone there: each pin runs only
+its own commands, whatever its channel delivers. The query explorer's pin never runs the entrypoint, so it needs none
+of the service's cluster permissions: its identity needs only the network path to the databases and to nullplatform.
 
 ## Flow
 
@@ -311,7 +315,7 @@ The routes call `resolveConnection(link) → { host, port, database, user, passw
 | `NP_API_KEY`, `NP_API_URL` | injected by the agent at spawn; the worker reads and reports on link actions, reads links, their action specifications and authz with them (bash gets them too) |
 | `NP_SCOPE_ENTRYPOINT`, `NP_SERVICE_PATH`, `NP_OVERRIDES_PATH` | the bash route's entrypoint, `--service-path` and `--overrides-path`s (the image sets the first two) |
 | `NP_PACKAGE_NAME`, `NP_PACKAGE_VERSION`, `NP_COMMAND_TYPES`, `NP_AGENT_SOURCES` | the package's name (default `worker`; the image sets `postgres-db`) and version; the bridge's manifest fields, printed by `--describe` |
-| `SQL_BROWSER_RESOLVER` | `postgres-db`: the connection is read from the link and its service. **Unset (and no development URL): this worker does not run the query explorer and leaves the three actions alone** |
+| `SQL_BROWSER_RESOLVER` | `postgres-db`: the connection is read from the link and its service, and the worker runs only the three actions. **Unset (and no development URL): this worker does not run the query explorer, leaves the three actions alone, and runs bash for everything else** |
 | `SQL_BROWSER_DEV_DATABASE_URL` | development resolver: the one database every link opens |
 | `SQL_BROWSER_STATEMENT_TIMEOUT_MS` | `statement_timeout` of each request, default 10000 (read only with a resolver) |
 | `SQL_BROWSER_CONNECT_TIMEOUT_MS` | how long opening the connection may take, default 3000 (read only with a resolver) |
@@ -396,7 +400,5 @@ with `?plugin=<the plugin's origin>&service=postgres-db&api=http://127.0.0.1:554
 - **No pool, no concurrency limit** in the worker: one connection per request.
 - **The bash route acts on the envelope as delivered.** Give `agent:run_command` on this agent only to whoever manages
   every service and link it handles, as with worker-bridge.
-- **The query explorer's pin runs bash too.** Its channel decides what it gets; a command routed to it that is not one
-  of the three runs the service's entrypoint with that pin's identity.
 - **Only the in-cluster `postgres-db` service has a resolver**; the RDS and Aurora services need their own resolver and
   TLS.

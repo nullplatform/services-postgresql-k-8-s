@@ -45,9 +45,12 @@ export const CLAIM_SETTLE_MS = 1_000;
 const ID = /^[A-Za-z0-9-]{1,64}$/;
 const record = (x: unknown): Record<string, unknown> | undefined => (x && typeof x === "object" && !Array.isArray(x) ? (x as Record<string, unknown>) : undefined);
 
-/** Whether a payload is a run-statement link action: the specification's slug, an action id and a link. */
+/**
+ * Whether a payload is a run-statement link action: its specification's slug. Its action id and link
+ * are the handler's to check: a notification without them is answered `ignored`.
+ */
 export function isStatementPayload(payload: Record<string, unknown>): boolean {
-  return record(payload.specification)?.slug === STATEMENT_ACTION && typeof payload.id === "string" && record(payload.link)?.id !== undefined;
+  return record(payload.specification)?.slug === STATEMENT_ACTION;
 }
 
 export interface StatementOutcome {
@@ -225,9 +228,9 @@ export function createStatementHandler({ platform, database, resolveConnection, 
   const claimed = new Set<string>();
   const settle = () => new Promise<void>((resolve) => setTimeout(resolve, claimSettleMs));
   return async (payload) => {
-    const actionId = String(payload.id);
-    const linkId = String(record(payload.link)!.id);
-    if (!ID.test(actionId) || !ID.test(linkId)) return { action_id: actionId, status: "ignored", message: "the action or link id is malformed" };
+    const actionId = typeof payload.id === "string" ? payload.id : "";
+    const linkId = String(record(payload.link)?.id ?? "");
+    if (!ID.test(actionId) || !ID.test(linkId)) return { action_id: actionId, status: "ignored", message: "the action or link id is missing or malformed" };
     if (claimed.has(actionId)) return { action_id: actionId, status: "ignored", message: `action ${actionId} was already taken by this worker` };
     claimed.add(actionId);
 

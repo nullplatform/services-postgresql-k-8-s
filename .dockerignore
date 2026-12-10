@@ -1,13 +1,17 @@
 # Only what the Dockerfile copies reaches the build context: the service (postgres-db) and the
 # worker's build inputs. Everything else stays out, local files included: worker/dev and its .env,
-# node_modules, the tests, tofu state.
+# node_modules, the tests, tofu state and variables, and the package's publish stack (the release
+# applies it from the repository, never from the image).
 *
 !postgres-db
 !worker/package.json
 !worker/bun.lock
 !worker/.npmrc
 !worker/src
+postgres-db/publish
 **/.terraform
+**/*.tfvars
+**/*.tfvars.json
 **/*.tfstate
 **/*.tfstate.*
 **/.env

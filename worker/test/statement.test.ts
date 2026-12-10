@@ -65,10 +65,23 @@ function setup(action: Partial<LinkAction> & { parameters?: Record<string, unkno
 }
 
 describe("run-statement", () => {
-  test("matches only the run-statement action of a link", () => {
+  test("matches by the specification's slug alone: run-statement, complete or not; nothing else", () => {
     expect(isStatementPayload({ id: "a", specification: { slug: "run-statement" }, link: { id: "l" } })).toBe(true);
+    // Incomplete, it is still a statement: the handler answers it ignored, it never goes to bash.
+    expect(isStatementPayload({ specification: { slug: "run-statement" } })).toBe(true);
+    expect(isStatementPayload({ id: "a", slug: "run-statement", specification: { slug: "database-user" }, link: { id: "l" } })).toBe(false);
     expect(isStatementPayload({ id: "a", specification: { slug: "delete-object" }, link: { id: "l" } })).toBe(false);
     expect(isStatementPayload({ id: "a", specification: { slug: "sql_browser" }, action: "catalog:action:create" })).toBe(false);
+  });
+
+  test("missing or malformed ids are ignored without a request", async () => {
+    const { handler, payload, reports, asked, ran } = setup({ parameters: { sql: "delete from tasks where id = 1", kind: "destructive" } });
+    for (const incomplete of [{ ...payload, id: "../act" }, { ...payload, link: { id: "lnk 1" } }, { ...payload, id: undefined }, { ...payload, id: 7 }, { ...payload, link: undefined }, { ...payload, link: null }, { ...payload, link: {} }]) {
+      expect(await handler(incomplete)).toMatchObject({ status: "ignored", message: "the action or link id is missing or malformed" });
+    }
+    expect(reports).toEqual([]);
+    expect(asked).toEqual([]);
+    expect(ran).toEqual([]);
   });
 
   test("runs the statement service-api has, not the envelope's, committed, and reports on the action", async () => {

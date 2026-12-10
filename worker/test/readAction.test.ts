@@ -94,12 +94,14 @@ function setup(action: Partial<LinkAction> & { parameters?: Record<string, unkno
 }
 
 describe("read actions: matching", () => {
-  test("describe-database and run-query of a link, with an action id; nothing else", () => {
+  test("by the specification's slug alone: describe-database and run-query, complete or not; nothing else", () => {
     expect(isReadActionPayload({ id: "a", specification: { slug: "run-query" }, link: { id: "l" } })).toBe(true);
     expect(isReadActionPayload({ id: "a", specification: { slug: "describe-database" }, link: { id: "l" } })).toBe(true);
+    // Incomplete, it is still a read: the handler answers it ignored, it never goes to bash.
+    expect(isReadActionPayload({ id: "a", specification: { slug: "run-query" } })).toBe(true);
+    expect(isReadActionPayload({ specification: { slug: "run-query" }, link: { id: "l" } })).toBe(true);
     expect(isReadActionPayload({ id: "a", specification: { slug: "run-statement" }, link: { id: "l" } })).toBe(false);
-    expect(isReadActionPayload({ id: "a", specification: { slug: "run-query" } })).toBe(false);
-    expect(isReadActionPayload({ specification: { slug: "run-query" }, link: { id: "l" } })).toBe(false);
+    expect(isReadActionPayload({ id: "a", slug: "run-query", specification: { slug: "database-user" }, link: { id: "l" } })).toBe(false);
     expect(isReadActionPayload({ id: "a", slug: "run-query", specification: { slug: "sql_browser" }, action: "catalog:action:create" })).toBe(false);
   });
 
@@ -182,11 +184,13 @@ describe("read actions: left alone", () => {
     expect(ran).toHaveLength(1);
   });
 
-  test("malformed ids are ignored without a request", async () => {
-    const { handler, payload, reports } = setup();
-    expect(await handler({ ...payload, id: "../act" })).toMatchObject({ status: "ignored", code: "BAD_REQUEST" });
-    expect(await handler({ ...payload, link: { id: "lnk 1" } })).toMatchObject({ status: "ignored", code: "BAD_REQUEST" });
+  test("missing or malformed ids are ignored without a request", async () => {
+    const { handler, payload, reports, asked } = setup();
+    for (const incomplete of [{ ...payload, id: "../act" }, { ...payload, link: { id: "lnk 1" } }, { ...payload, id: undefined }, { ...payload, id: 7 }, { ...payload, link: undefined }, { ...payload, link: null }, { ...payload, link: {} }]) {
+      expect(await handler(incomplete)).toMatchObject({ status: "ignored", code: "BAD_REQUEST" });
+    }
     expect(reports).toEqual([]);
+    expect(asked).toEqual([]);
   });
 });
 

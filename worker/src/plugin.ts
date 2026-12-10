@@ -6,11 +6,19 @@
  *   2. run-statement: the link's `run-statement` action (statement.ts), every write, run and reported
  *      on the action once service-api (and any approval configured for it) let it through.
  *   3. execute: everything else (the postgres-db service's own service and link actions, and any
- *      command this worker does not know) runs the bash entrypoint, as worker-bridge does (bridge.ts).
+ *      command this worker does not know).
  *
- * The first two match by `specification.slug`, an action id and a link, whether or not this worker
- * runs the query explorer: a worker without a connection resolver answers them with `leaveAlone`, so
- * none of the three ever reaches bash. Bash knows nothing of the query explorer.
+ * The first two match by `specification.slug` alone, whether or not this worker runs the query
+ * explorer: a worker without a connection resolver answers them with `leaveAlone`, and a notification
+ * without a valid action id or link is answered `ignored` by the route's handler, so none of the three
+ * ever reaches bash. Each pin runs only its own commands:
+ *
+ *   - the service's pin (no resolver) runs the bash entrypoint for the third route, as worker-bridge
+ *     does (bridge.ts);
+ *   - the query explorer's pin (a resolver) runs no bash at all: the third route answers `ignored`
+ *     (`leaveToServiceRoute`), whatever its channel delivers.
+ *
+ * Bash knows nothing of the query explorer.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { definePlugin, execute, type Plugin, type Route } from "@nullplatform/plugin";
@@ -27,6 +35,11 @@ export interface WorkerOptions {
   commandTypes: string[];
   read: ReadActionHandler;
   statement: StatementHandler;
+  /**
+   * Whether this worker runs the query explorer (it has a connection resolver). Such a worker runs
+   * nothing else: every other command is answered `ignored` (QUERY_EXPLORER_ONLY), and bash never runs.
+   */
+  queryExplorer: boolean;
   bridge: BridgeConfig & { spawn?: Spawn; mirror?: Mirror };
 }
 
@@ -43,6 +56,24 @@ export const leaveAlone = async (payload: Record<string, unknown>): Promise<Read
   code: NOT_CONFIGURED,
   message: "this worker does not run the query explorer's actions (no SQL_BROWSER_RESOLVER)",
 });
+
+/** The code the query explorer's pin answers every other command with. */
+export const QUERY_EXPLORER_ONLY = "SQL_BROWSER_ONLY";
+
+/**
+ * The third route of a worker that runs the query explorer: no request and no bash. The command
+ * stays as it is for the service's pin, which runs it.
+ */
+export function leaveToServiceRoute(): Route {
+  return execute(async (payload) => ({
+    stdout: JSON.stringify({
+      action_id: typeof payload.id === "string" ? payload.id : "",
+      status: "ignored",
+      code: QUERY_EXPLORER_ONLY,
+      message: "this worker runs only the query explorer's actions (SQL_BROWSER_RESOLVER is set); the service's worker runs this command",
+    }),
+  }));
+}
 
 /** The document a transport delivered, for the bash route: the SDK hands routes only the payload it unwraps from it. */
 const delivered = new AsyncLocalStorage<Record<string, unknown>>();
@@ -80,7 +111,7 @@ export function createWorker(options: WorkerOptions): Plugin {
   const plugin = definePlugin({
     package: options.package,
     agent,
-    routes: [readActionRoute(options.read), statementRoute(options.statement), bridgeRoute(options.bridge)],
+    routes: [readActionRoute(options.read), statementRoute(options.statement), options.queryExplorer ? leaveToServiceRoute() : bridgeRoute(options.bridge)],
     // The bridge's manifest fields, which the SDK's describe has no place for (no route declares a
     // channel, and its Capabilities always answer `action`): printed beside it, as the bridge does.
     tooling: { command_types: options.commandTypes, agent },

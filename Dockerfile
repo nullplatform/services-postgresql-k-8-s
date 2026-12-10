@@ -3,8 +3,9 @@
 # services/postgresql-k8s worker image: the in-cluster Postgres service and the query explorer in one
 # worker. The controlplane agent dials it over gRPC and hands it every command: the query explorer's
 # three link actions (describe-database, run-query, run-statement) are run by the worker itself, and
-# only on a worker given a connection resolver (SQL_BROWSER_RESOLVER); everything else runs the
-# service's bash entrypoint exactly as worker-bridge does. See worker/README.md.
+# only on a worker given a connection resolver (SQL_BROWSER_RESOLVER), which runs nothing else; on a
+# worker without one, everything else runs the service's bash entrypoint exactly as worker-bridge
+# does. See worker/README.md.
 
 # ── stage 1: compile the worker (worker/) to a static musl binary ──────────
 # The same bun the worker is tested with (.github/workflows/worker.yml bun-version): move both together.

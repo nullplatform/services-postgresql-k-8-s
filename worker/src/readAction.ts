@@ -50,9 +50,12 @@ const ID = /^[A-Za-z0-9-]{1,64}$/;
 const record = (x: unknown): Record<string, unknown> | undefined => (x && typeof x === "object" && !Array.isArray(x) ? (x as Record<string, unknown>) : undefined);
 const isReadSlug = (slug: unknown): slug is ReadActionSlug => (READ_ACTIONS as readonly unknown[]).includes(slug);
 
-/** Whether a payload is a read link action: one of the read slugs, an action id and a link. */
+/**
+ * Whether a payload is a read link action: its specification's slug is one of the read slugs. Its
+ * action id and link are the handler's to check: a notification without them is answered `ignored`.
+ */
 export function isReadActionPayload(payload: Record<string, unknown>): boolean {
-  return isReadSlug(record(payload.specification)?.slug) && typeof payload.id === "string" && record(payload.link)?.id !== undefined;
+  return isReadSlug(record(payload.specification)?.slug);
 }
 
 /** What the agent is told: never the statement, the rows or the database's words. */
@@ -290,9 +293,9 @@ export function createReadActionHandler({ platform, database, resolveConnection,
   }
 
   return async (payload) => {
-    const actionId = String(payload.id);
-    const linkId = String(record(payload.link)!.id);
-    if (!ID.test(actionId) || !ID.test(linkId)) return { action_id: actionId, status: "ignored", code: "BAD_REQUEST", message: "the action or link id is malformed" };
+    const actionId = typeof payload.id === "string" ? payload.id : "";
+    const linkId = String(record(payload.link)?.id ?? "");
+    if (!ID.test(actionId) || !ID.test(linkId)) return { action_id: actionId, status: "ignored", code: "BAD_REQUEST", message: "the action or link id is missing or malformed" };
     if (claimed.has(actionId)) return { action_id: actionId, status: "ignored", code: "ALREADY_TAKEN", message: `action ${actionId} is already being run by this worker` };
     claimed.add(actionId);
     try {

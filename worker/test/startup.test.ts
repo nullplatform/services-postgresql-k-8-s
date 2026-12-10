@@ -5,7 +5,8 @@ import { db, integration } from "./database";
 
 // src/index.ts as it is started: without a connection resolver it starts and leaves the query
 // explorer's actions alone (test/grpc.test.ts); with a resolver it refuses to start on a setting it
-// cannot use, and otherwise answers the agent's gRPC protocol. No database and no platform are
+// cannot use, and otherwise answers the agent's gRPC protocol, running only the query explorer's
+// actions. No database and no platform are
 // needed: the URLs below point nowhere, and without an API key a read action is left alone before
 // either is touched.
 
@@ -98,10 +99,14 @@ describe("over the agent's gRPC protocol", () => {
     }
   });
 
-  test("any other command runs the bash entrypoint, as worker-bridge does", async () => {
+  test("any other command is left alone: with a resolver the worker never runs the bash entrypoint", async () => {
     for (const document of [linkAction("delete-object"), { notification: { action: "service:action:create", slug: "create-database" } }, { notification: { id: "exec-1", action: "catalog:action:create", slug: "run-query", specification: { slug: "sql_browser" } } }]) {
       const response = await plugin.execute(document);
-      expect(response.result).toMatchObject({ success: true, exitCode: 0, data: { exitCode: 0, stdout: expect.stringContaining(`context=${JSON.stringify(document)}`) } });
+      expect(response.result).toMatchObject({ success: true, exitCode: 0 });
+      const data = response.result?.data as { stdout: string };
+      // The fixture entrypoint would have printed the context: it never ran.
+      expect(data.stdout).not.toContain("context=");
+      expect(JSON.parse(data.stdout)).toMatchObject({ status: "ignored", code: "SQL_BROWSER_ONLY" });
     }
   });
 });

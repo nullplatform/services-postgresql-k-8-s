@@ -5,7 +5,8 @@
  * postgres-db bash entrypoint as worker-bridge does (see plugin.ts). Nothing is exposed inbound.
  *
  * Only a worker given a connection resolver (SQL_BROWSER_RESOLVER, or SQL_BROWSER_DEV_DATABASE_URL in
- * development) runs the query explorer's actions; any other leaves them alone, without a request.
+ * development) runs the query explorer's actions; any other leaves them alone, without a request. A
+ * worker with a resolver runs only those: it leaves every other command alone, and never runs bash.
  */
 import { main } from "@nullplatform/plugin";
 import { type Mirror, bridgeConfigOf } from "./bridge";
@@ -61,6 +62,7 @@ const worker = createWorker({
   commandTypes: list(env.NP_COMMAND_TYPES, "scope,service,action"),
   read,
   statement,
+  queryExplorer: resolver !== undefined,
   bridge: { ...bridgeConfigOf(startEnv), ...(serving ? {} : { mirror: stderrOnly }) },
 });
 

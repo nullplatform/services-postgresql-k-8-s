@@ -36,7 +36,7 @@ The service lives under [`postgres-db/`](./postgres-db) so the repo stays open f
 └── README.md
 ```
 
-The image's worker runs the query explorer's three link actions itself, on a worker given `SQL_BROWSER_RESOLVER`, and runs `postgres-db/entrypoint/entrypoint` for everything else, exactly as worker-bridge does: see [`worker/README.md`](./worker/README.md).
+The image's worker runs the query explorer's three link actions itself, on a worker given `SQL_BROWSER_RESOLVER`, and only those there; a worker without it runs `postgres-db/entrypoint/entrypoint` for everything else, exactly as worker-bridge does: see [`worker/README.md`](./worker/README.md).
 
 ## Service Configuration Parameters
 
@@ -144,7 +144,7 @@ The link `database-user` and the actions `run-ddl-query` and `run-dml-query` com
 
 Prerequisites: an agent whose `TAGS` match the channel's `tags_selectors`, with `public.ecr.aws/nullplatform/*` in `worker.allowedRegistries` and `np-postgres-db` in its `worker_orchestrated_packages` (the worker then runs as the agent's service account, the one with the RBAC above), on a cluster that meets the [cluster prerequisites](#cluster-prerequisites).
 
-The query explorer's link actions need one more pin of the same image, to a worker with `SQL_BROWSER_RESOLVER=postgres-db` and an API key that can read link secrets, fed by its own agent channel: source `service`, filtered by `specification.slug` in `describe-database`, `run-query` and `run-statement`. The service's own channel then excludes the three slugs (`specification.slug` `$nin` them). A worker without `SQL_BROWSER_RESOLVER` leaves those actions alone, so the service's worker does nothing with one it gets. See [Two pins of one image](./worker/README.md#two-pins-of-one-image).
+The query explorer's link actions need one more pin of the same image, to a worker with `SQL_BROWSER_RESOLVER=postgres-db` and an API key that can read link secrets, fed by its own agent channel: source `service`, filtered by `specification.slug` in `describe-database`, `run-query` and `run-statement`. The service's own channel then excludes the three slugs (`specification.slug` `$nin` them). A worker without `SQL_BROWSER_RESOLVER` leaves those actions alone, so the service's worker does nothing with one it gets; a worker with it leaves every other command alone and never runs the entrypoint, so the query explorer's worker does nothing with a service command it gets. See [Two pins of one image](./worker/README.md#two-pins-of-one-image).
 
 ## How the package is published
 
