@@ -9,11 +9,13 @@
  *
  *   plugin ── GET /link, GET /link/{id}, GET /application/{id},
  *             GET /link_specification/{id}/action_specification,
- *             POST /link/{id}/action, GET /link/{id}/action/{id} ──▶ this server
- *   this server ── the action's notification, over the agent's gRPC protocol ──▶ the worker
+ *             POST /link/{id}/action, GET /link/{id}/action/{id},
+ *             POST /link/{id}/action/{id}/execute, GET /link/{id}/action/{id}/execution[/{id}] ──▶ this server
+ *   this server ── a durable action's notification, or an ephemeral one's execution (answered in the
+ *             same call), over the agent's gRPC protocol ──▶ the worker
  *   worker ── POST /token, GET /link/{id}, GET /link_specification/{id}/action_specification,
- *             GET and PATCH /link/{id}/action/{id}, GET /authz ──▶ this server
- *             (then the database of dev/.env)
+ *             GET and PATCH /link/{id}/action/{id}, GET /link/{id}/action/{id}/execution/{id},
+ *             GET /authz ──▶ this server (then the database of dev/.env)
  *
  * The worker is src/index.ts as the agent starts it: one process for the life of this server
  * (the SDK's `startPluginProcess`), with the development resolver, so every link opens the local
@@ -30,10 +32,17 @@
  * - the notification's exact fields (the SDK's link-action fixture is the model: id, action, slug,
  *   status, parameters, specification, link, service, user);
  * - approvals: every action is created `pending` and delivered at once (no `pending_create`).
+ *
+ * Ephemeral actions (a specification with `execution.mode: "ephemeral"`: the two reads) follow
+ * main-service-api's feat/ephemeral-link-actions (8168c66, not merged): created `pending` with no
+ * notification; `POST …/execute { reply_key }` by the creator records a `running` execution, delivers
+ * it to the worker synchronously and answers `{ execution, result }` with the worker's answer, which
+ * is stored nowhere. Not modeled: approvals, parameter redaction for other readers, timeouts.
  */
 import Ajv, { type ValidateFunction } from "ajv";
 import { type Spawn, startPluginProcess } from "@nullplatform/plugin/testing";
 import { randomUUID } from "node:crypto";
+import { parametersDigest } from "../src/digest";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { actionsDir, DEV_DATABASE_URL, devDatabaseUrl, root } from "./database-url";
@@ -124,6 +133,8 @@ interface ActionSpecification {
   type: string;
   parallelize: boolean;
   retryable: boolean;
+  /** Absent: durable. `ephemeral`: a permission, run through executions. */
+  execution?: { mode: string; timeout_ms?: number };
   parameters: { schema: object };
   results: { schema: object };
 }
@@ -158,10 +169,29 @@ interface Action {
   messages: unknown[];
   created_by: string;
   managed: boolean;
+  execution_mode: "durable" | "ephemeral";
   created_at: string;
   updated_at: string;
 }
 const actions = new Map<string, Action>();
+
+/** One run of an ephemeral action, as service-api's `action_executions` row: never its parameters or its answer. */
+interface Execution {
+  id: string;
+  action_id: string;
+  executed_by: string;
+  status: "running" | "success" | "failed";
+  error_code: string | null;
+  notification_id: string | null;
+  parameters_digest: string;
+  started_at: string;
+  finished_at: string | null;
+  duration_ms: number | null;
+  created_at: string;
+  updated_at: string;
+}
+const executions = new Map<string, Execution>();
+const EXECUTIONS_KEPT = 2000;
 const ACTIONS_KEPT = 500;
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -288,14 +318,17 @@ async function createAction(worker: Awaited<ReturnType<typeof startPluginProcess
   const validate = validators.get(spec.id)!.parameters;
   if (!isObject(parameters) || !validate(parameters)) throw servicesError.validation(`body/parameters ${ajv.errorsText(validate.errors, { dataVar: "" })}`);
   if (target.status !== "active") throw servicesError.validation("Only active links can execute custom actions");
-  if (!spec.parallelize) {
+  const executionMode = spec.execution?.mode === "ephemeral" ? "ephemeral" : "durable";
+  if (!spec.parallelize && executionMode === "durable") {
     const open = [...actions.values()].find((candidate) => candidate.link_id === target.id && candidate.specification_id === spec.id && !["success", "failed", "cancelled"].includes(candidate.status));
     if (open) throw servicesError.validation(`There is already an action with status "${open.status}" for specification ${spec.id} and type ${spec.type}`);
   }
   const now = new Date().toISOString();
-  const action: Action = { id: randomUUID(), name: spec.name, slug: spec.slug, status: "pending", type: spec.type, specification_id: spec.id, link_id: target.id, parameters, results: {}, messages: [], created_by: USER_ID, managed: false, created_at: now, updated_at: now };
+  const action: Action = { id: randomUUID(), name: spec.name, slug: spec.slug, status: "pending", type: spec.type, specification_id: spec.id, link_id: target.id, parameters, results: {}, messages: [], created_by: USER_ID, managed: false, execution_mode: executionMode, created_at: now, updated_at: now };
   actions.set(action.id, action);
   if (actions.size > ACTIONS_KEPT) actions.delete(actions.keys().next().value as string);
+  // An ephemeral action is the permission: nobody is notified; the plugin runs it with POST …/execute.
+  if (executionMode === "ephemeral") return Response.json(action);
 
   const started = Date.now();
   // Delivered after the answer, as service-api's notification is: the plugin polls the action.
@@ -304,6 +337,75 @@ async function createAction(worker: Awaited<ReturnType<typeof startPluginProcess
     (error: unknown) => console.error(`[stand-in] ${spec.slug} ${action.id}: not delivered (${error instanceof Error ? error.message : String(error)})`),
   );
   return Response.json(action);
+}
+
+const REPLY_KEY = /^[A-Za-z0-9_-]{43}$/;
+const ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
+/** services' EphemeralActionError: `{ statusCode, code, error, message }`, with the closed execution once there is one. */
+const ephemeralError = (status: number, code: string, message: string, execution?: Execution) =>
+  Response.json({ statusCode: status, code, error: status === 400 ? "Bad Request" : status === 403 ? "Forbidden" : status === 409 ? "Conflict" : "Bad Gateway", message, ...(execution ? { execution } : {}) }, { status });
+
+/**
+ * services `POST /link/:linkId/action/:id/execute` (EphemeralActionService.execute): the creator of an
+ * ephemeral action that still holds, one running execution at a time; the execution is recorded
+ * `running`, delivered to the worker synchronously, closed with the worker's outcome, and the worker's
+ * answer handed back here and nowhere else.
+ */
+async function executeAction(worker: Awaited<ReturnType<typeof startPluginProcess>>, linkId: string, actionId: string, body: Record<string, unknown>): Promise<Response> {
+  const target = linkOf(linkId);
+  if (!actionAccess(target.entity_nrn)) throw servicesError.authorization();
+  if (typeof body.reply_key !== "string" || !REPLY_KEY.test(body.reply_key)) throw servicesError.validation('body/reply_key must match pattern "^[A-Za-z0-9_-]{43}$"');
+  const action = actionOf(linkId, actionId);
+  if (action.execution_mode !== "ephemeral") return ephemeralError(400, "ACTION_NOT_EPHEMERAL", `Action ${actionId} is not ephemeral`);
+  if (action.created_by !== USER_ID) return ephemeralError(403, "NOT_ACTION_CREATOR", "Only the creator of an ephemeral action can execute it");
+  if (action.status === "cancelled") return ephemeralError(409, "PERMISSION_REVOKED", `Action ${actionId} was cancelled`);
+  if (target.status !== "active" && target.status !== "updating") return ephemeralError(409, "LINK_NOT_ACTIVE", `Link ${linkId} is ${target.status}`);
+  if ([...executions.values()].some((candidate) => candidate.action_id === actionId && candidate.status === "running")) return ephemeralError(409, "EXECUTION_IN_PROGRESS", `Action ${actionId} is already running`);
+  const spec = SPECIFICATIONS.find((candidate) => candidate.id === action.specification_id)!;
+
+  const started = new Date();
+  const execution: Execution = { id: randomUUID(), action_id: actionId, executed_by: USER_ID, status: "running", error_code: null, notification_id: null, parameters_digest: parametersDigest(action.parameters), started_at: started.toISOString(), finished_at: null, duration_ms: null, created_at: started.toISOString(), updated_at: started.toISOString() };
+  executions.set(execution.id, execution);
+  if (executions.size > EXECUTIONS_KEPT) executions.delete(executions.keys().next().value as string);
+  const close = (status: Execution["status"], errorCode: string | null) => {
+    const finished = new Date();
+    Object.assign(execution, { status, error_code: errorCode, finished_at: finished.toISOString(), duration_ms: finished.getTime() - started.getTime(), updated_at: finished.toISOString() });
+  };
+  const delivery = {
+    notification: {
+      action: "service:action:execute",
+      id: action.id,
+      name: action.name,
+      slug: action.slug,
+      type: action.type,
+      specification: { id: spec.id, slug: spec.slug },
+      link: { id: target.id, entity_nrn: target.entity_nrn, specification: { id: LINK_SPECIFICATION_ID, slug: "database-user" }, dimensions: target.dimensions },
+      service: { id: SERVICE_ID, specification: { slug: "postgres-db" }, dimensions: {} },
+      parameters: action.parameters,
+      created_by: action.created_by,
+      entity_nrn: target.entity_nrn,
+      execution: { id: execution.id, executed_by: execution.executed_by, reply_key: body.reply_key, timeout_ms: spec.execution?.timeout_ms ?? 15000 },
+    },
+  };
+  let result: unknown;
+  try {
+    const response = await worker.execute(delivery);
+    const stdout = (response.result?.data as { stdout?: unknown } | undefined)?.stdout;
+    result = response.result?.success && typeof stdout === "string" ? JSON.parse(stdout) : undefined;
+  } catch (error) {
+    console.error(`[stand-in] ${spec.slug} ${action.id}: execution ${execution.id} not delivered (${error instanceof Error ? error.message : String(error)})`);
+  }
+  if (!isObject(result) || typeof result.ok !== "boolean") {
+    close("failed", "AGENT_ERROR");
+    return ephemeralError(502, "EXECUTION_DISPATCH_FAILED", "The worker did not answer the execution", execution);
+  }
+  close(result.ok ? "success" : "failed", result.ok ? null : typeof result.code === "string" && ERROR_CODE.test(result.code) ? result.code : "WORKER_FAILED");
+  console.error(`[stand-in] ${spec.slug} ${action.id}: execution ${execution.id} ${execution.status}${execution.error_code ? ` (${execution.error_code})` : ""} in ${execution.duration_ms} ms`);
+  return Response.json({ execution, result });
+}
+
+function executionsOf(actionId: string): Execution[] {
+  return [...executions.values()].filter((candidate) => candidate.action_id === actionId).reverse();
 }
 
 function actionOf(linkId: string, actionId: string): Action {
@@ -345,6 +447,7 @@ async function route(worker: Awaited<ReturnType<typeof startPluginProcess>>, req
     return Response.json({ id: Number(match[1]), name: application.name, slug: application.name, status: "active", nrn: applicationNrn(match[1]!) });
   }
   if ((match = is("POST", /^\/link\/([^/]+)\/action$/))) return createAction(worker, decodeURIComponent(match[1]!), await bodyOf(request));
+  if ((match = is("POST", /^\/link\/([^/]+)\/action\/([^/]+)\/execute$/))) return executeAction(worker, decodeURIComponent(match[1]!), decodeURIComponent(match[2]!), await bodyOf(request));
 
   // ---- asked by both ----
   if ((match = is("GET", /^\/link_specification\/([^/]+)\/action_specification$/))) {
@@ -356,6 +459,23 @@ async function route(worker: Awaited<ReturnType<typeof startPluginProcess>>, req
     const linkId = decodeURIComponent(match[1]!);
     readableLink(request, linkId);
     return Response.json(actionOf(linkId, decodeURIComponent(match[2]!)));
+  }
+
+  if ((match = is("GET", /^\/link\/([^/]+)\/action\/([^/]+)\/execution$/))) {
+    const linkId = decodeURIComponent(match[1]!);
+    readableLink(request, linkId);
+    const rows = executionsOf(actionOf(linkId, decodeURIComponent(match[2]!)).id);
+    const offset = Number(searchParams.get("offset") ?? 0);
+    const limit = Number(searchParams.get("limit") ?? 30);
+    return Response.json({ paging: { offset, limit, total: rows.length }, results: rows.slice(offset, offset + limit) });
+  }
+  if ((match = is("GET", /^\/link\/([^/]+)\/action\/([^/]+)\/execution\/([^/]+)$/))) {
+    const linkId = decodeURIComponent(match[1]!);
+    readableLink(request, linkId);
+    const action = actionOf(linkId, decodeURIComponent(match[2]!));
+    const execution = executions.get(decodeURIComponent(match[3]!));
+    if (!execution || execution.action_id !== action.id) throw servicesError.notFound(`execution ${match[3]}`);
+    return Response.json(execution);
   }
 
   // ---- asked by the worker ----

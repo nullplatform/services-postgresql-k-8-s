@@ -1,10 +1,11 @@
 /**
  * The SQL browser's worker. The controlplane agent spawns it and hands it commands over gRPC (or
  * execs it with one document); it answers the link actions of the query explorer (`run-query`,
- * `describe-database`, `run-statement`) and nothing else (see plugin.ts). Nothing is exposed inbound.
+ * `describe-database`, `run-statement`, the reads as ephemeral executions too) and nothing else (see plugin.ts). Nothing is exposed inbound.
  */
 import { main } from "@nullplatform/plugin";
 import { ConnectionConfigError, configuredResolver } from "./connection";
+import { createEphemeralReadHandler } from "./ephemeral";
 import { createPlatform } from "./platform";
 import { createWorker } from "./plugin";
 import { DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_STATEMENT_TIMEOUT_MS, createPostgres } from "./postgres";
@@ -34,6 +35,7 @@ const worker = createWorker({
   package: { name: env.NP_PACKAGE_NAME ?? "sql-browser", version: env.NP_PACKAGE_VERSION ?? "0.0.0" },
   read: createReadActionHandler({ platform, database, resolveConnection: resolver.resolve }),
   statement: createStatementHandler({ platform, database, resolveConnection: resolver.resolve }),
+  ephemeral: createEphemeralReadHandler({ platform, database, resolveConnection: resolver.resolve }),
 });
 
 await main(worker);

@@ -1,6 +1,6 @@
 /**
  * The little the worker reads from and writes to nullplatform: the link action it was notified of
- * (read, then reported on), the link and its action specifications, whether the user who created the
+ * (read, then reported on; an ephemeral one's execution read back, never written), the link and its action specifications, whether the user who created the
  * action holds a permission on the link, and, for the `postgres-db` resolver, the link's service and
  * its specification. Reads use the agent's API key (NP_API_KEY, injected at spawn), so the worker can
  * only ever see its own organization — that is the tenancy check.
@@ -34,12 +34,29 @@ export interface Link {
 /** A link's custom action as service-api serializes it (`GET /link/{id}/action/{id}`). */
 export interface LinkAction {
   id: string;
+  /** The link the action belongs to: service-api reads an action by its id alone, the link in the path only authorizes. */
+  link_id?: string;
   status?: string;
   specification_id?: string;
   parameters?: Record<string, unknown> | null;
   results?: Record<string, unknown> | null;
   /** The user whose token created the action. */
   created_by?: string | null;
+  /** `durable` (notified and reported on) or `ephemeral` (a permission run through executions); absent on a service-api that predates it. */
+  execution_mode?: string;
+}
+
+/**
+ * One run of an ephemeral link action as service-api records it
+ * (`GET /link/{id}/action/{id}/execution/{id}`): never its parameters or its answer.
+ */
+export interface LinkActionExecution {
+  id: string;
+  action_id?: string;
+  executed_by?: string | null;
+  status?: string;
+  /** sha256 (hex) of the canonical JSON of the parameters the execution was started with (digest.ts). */
+  parameters_digest?: string | null;
 }
 
 /**
@@ -69,6 +86,8 @@ export interface Platform {
   getLinkAction(linkId: string, actionId: string): Promise<LinkAction>;
   /** The action specifications of a link specification (cached like a specification). */
   listLinkActionSpecifications(linkSpecificationId: string): Promise<Specification[]>;
+  /** An execution of an ephemeral link action, never cached: it decides whether a synchronous delivery is genuine. */
+  getLinkActionExecution(linkId: string, actionId: string, executionId: string): Promise<LinkActionExecution>;
   /** Reports status, results and messages of a link action. */
   updateLinkAction(linkId: string, actionId: string, report: LinkActionReport): Promise<void>;
 }
@@ -149,6 +168,7 @@ export function createPlatform({ apiUrl = "https://api.nullplatform.com", apiKey
   return {
     getLinkAction: (linkId, actionId) => fresh<LinkAction>(linkActionPath(linkId, actionId)),
     listLinkActionSpecifications: async (id) => (await get<{ results?: Specification[] }>(`/link_specification/${encodeURIComponent(id)}/action_specification?limit=100`, specificationTtlMs)).results ?? [],
+    getLinkActionExecution: (linkId, actionId, executionId) => fresh<LinkActionExecution>(`${linkActionPath(linkId, actionId)}/execution/${encodeURIComponent(executionId)}`),
     updateLinkAction: (linkId, actionId, report) => patch(linkActionPath(linkId, actionId), report),
     getService: (id) => get<Service>(`/service/${encodeURIComponent(id)}`, cacheTtlMs),
     getSpecification: (id) => get<Specification>(`/service_specification/${encodeURIComponent(id)}`, specificationTtlMs),
