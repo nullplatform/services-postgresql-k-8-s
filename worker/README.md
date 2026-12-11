@@ -46,7 +46,7 @@ dev/               the local database (setup.sh, seed.sql), a local runner (run.
 
 On the service's pin (no connection resolver), for every command that is not one of the query explorer's link
 actions, [`src/bridge.ts`](src/bridge.ts) does what
-worker-bridge v2.0.7 (nullplatform/worker-bridge `src/index.ts`) does:
+the worker of the `public.ecr.aws/nullplatform/scopes/worker-bridge:2.0.7` image (the agent's worker bridge) does:
 
 - runs `bash $NP_SCOPE_ENTRYPOINT --service-path=$NP_SERVICE_PATH`, plus one `--overrides-path=<path>` per entry of the
   comma-separated `NP_OVERRIDES_PATH` (defaults `/app/entrypoint`, `/app`, none; the image sets the first two to

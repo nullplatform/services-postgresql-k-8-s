@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { ActionError } from "@nullplatform/plugin";
 import { ENTRYPOINT_FAILED, type EntrypointRun, bridgeConfigOf, bunSpawn, entrypointArgv, failureMessage, runEntrypoint } from "../src/bridge";
 
-// worker-bridge v2.0.7 (nullplatform/worker-bridge src/index.ts) is the reference: its defaults,
+// The worker of the public.ecr.aws/nullplatform/scopes/worker-bridge:2.0.7 image is the reference: its defaults,
 // its command line, its environment and its answer.
 
 const FIXTURE = resolve(import.meta.dir, "fixtures/entrypoint");

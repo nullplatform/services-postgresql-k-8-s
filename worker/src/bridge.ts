@@ -1,7 +1,7 @@
 /**
  * The bash route: everything that is not one of the query explorer's link actions (the postgres-db
  * service's own service and link actions, and any other command) runs the service's bash entrypoint exactly as
- * worker-bridge v2.0.7 (nullplatform/worker-bridge src/index.ts) does:
+ * the worker of the public.ecr.aws/nullplatform/scopes/worker-bridge:2.0.7 image (the agent's worker bridge) does:
  *
  *   bash $NP_SCOPE_ENTRYPOINT --service-path=$NP_SERVICE_PATH [--overrides-path=<each of NP_OVERRIDES_PATH>]
  *
