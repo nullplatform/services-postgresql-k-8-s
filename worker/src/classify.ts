@@ -33,7 +33,7 @@ const READ_VERBS = new Set(["SELECT", "WITH", "VALUES", "TABLE", "EXPLAIN", "SHO
 /** First words of statements that only add. */
 const WRITE_VERBS = new Set(["INSERT", "CREATE"]);
 /** Words that change or remove what exists, wherever they appear (`WITH x AS (DELETE …)`, `ON CONFLICT DO UPDATE`). */
-const DESTRUCTIVE_WORDS = new Set(["UPDATE", "DELETE", "DROP", "TRUNCATE", "ALTER", "GRANT", "REVOKE", "MERGE", "REPLACE"]);
+const DESTRUCTIVE_WORDS = new Set(["UPDATE", "DELETE", "DROP", "TRUNCATE", "ALTER", "GRANT", "REVOKE", "MERGE"]);
 /** What a CREATE may make and still only add: a function, trigger, rule or role can change everything after it. */
 const CREATE_OBJECTS = new Set(["TABLE", "INDEX", "VIEW", "SCHEMA", "SEQUENCE", "TYPE", "UNIQUE", "TEMP", "TEMPORARY", "UNLOGGED", "MATERIALIZED"]);
 /**

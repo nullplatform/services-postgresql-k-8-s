@@ -4,6 +4,7 @@ import { classify, wordsOf } from "../src/classify";
 describe("classify", () => {
   test.each([
     ["select * from tasks", "read"],
+    ["select replace('a','a','b')", "read"],
     ["  (select 1)", "read"],
     ["with t as (select 1) select * from t", "read"],
     ["explain select * from tasks", "read"],
@@ -24,6 +25,7 @@ describe("classify", () => {
     ["with gone as (delete from tasks returning *) select * from gone", "destructive"],
     ["insert into tasks (id, title) values (1, 'a') on conflict (id) do update set title = 'b'", "destructive"],
     ["create or replace view v as select 1", "destructive"],
+    ["create or replace function f() returns int as $$ select 1 $$ language sql", "destructive"],
     ["create function f() returns int as $$ select 1 $$ language sql", "destructive"],
     ["create trigger t after insert on tasks for each row execute function f()", "destructive"],
     ["do $$ begin perform 1; end $$", "destructive"],
