@@ -21,7 +21,7 @@
 import { randomUUID } from "node:crypto";
 import { classify } from "./classify";
 import type { ResolveConnection } from "./connection";
-import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError } from "./platform";
+import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError, REPORT_RETRY_MS } from "./platform";
 import { type Database, QueryError, redact } from "./postgres";
 import { logText } from "./logText";
 import { CommandError, SQL_MAX } from "./protocol";
@@ -214,13 +214,6 @@ export interface StatementOptions {
   /** The waits before each new try of the final report (REPORT_RETRY_MS); the tests use zeros. */
   reportRetryMs?: readonly number[];
 }
-
-/**
- * The waits before each new try of the final report. The statement has already committed (or
- * failed) by then, and the report is the only thing that tells the requester: one lost to a
- * passing error would leave the action in_progress forever.
- */
-const REPORT_RETRY_MS = [1_000, 3_000, 9_000];
 
 export function createStatementHandler({ platform, database, resolveConnection, log = (text: string) => console.error(text), claimSettleMs = CLAIM_SETTLE_MS, reportRetryMs = REPORT_RETRY_MS }: StatementOptions): StatementHandler {
   // In this process, an action id is taken before the first await: a second delivery while the

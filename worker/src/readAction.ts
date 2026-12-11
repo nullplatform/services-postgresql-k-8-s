@@ -23,7 +23,9 @@
  *      plugin offers run-statement for) and runs it READ ONLY with `limit + 1` rows and 512 KiB of
  *      rows; describe-database lists the user schemas.
  *   5. the result, or the error with the database's own words, is SEALED to the reply key
- *      (seal.ts) and reported only if the action is still `in_progress` with this run's claim.
+ *      (seal.ts) and reported only if the action is still `in_progress` with this run's claim. The
+ *      action is read back with the report's retries; one that cannot be read back is reported
+ *      as REPORT_FAILED, so it does not stay `in_progress`.
  *
  * What stays in clear on the action, readable by anyone with `service:action:read` on the link: its
  * parameters (the SQL text, the limit, the reply key, which is a public key), its creator, status
@@ -34,7 +36,7 @@
 import { randomUUID } from "node:crypto";
 import { classify } from "./classify";
 import type { DatabaseConnection, ResolveConnection } from "./connection";
-import { type Link, type LinkActionReport, type Platform, PlatformError } from "./platform";
+import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError, REPORT_RETRY_MS } from "./platform";
 import { codeOf, logText } from "./logText";
 import { type Database, type QueryResult, QueryError, redact } from "./postgres";
 import { CommandError, READ_ACTIONS, type ReadActionSlug, type ReadParameters, parseReadParameters } from "./protocol";
@@ -192,9 +194,11 @@ export interface ReadActionOptions {
   log?: (text: string) => void;
   /** The most bytes of plaintext one sealed result holds (SEALED_MAX_BYTES); the tests lower it. */
   sealMaxBytes?: number;
+  /** The waits before each new try of the read-back before the final report (REPORT_RETRY_MS); the tests use zeros. */
+  reportRetryMs?: readonly number[];
 }
 
-export function createReadActionHandler({ platform, database, resolveConnection, log = (text: string) => console.error(text), sealMaxBytes = SEALED_MAX_BYTES }: ReadActionOptions): ReadActionHandler {
+export function createReadActionHandler({ platform, database, resolveConnection, log = (text: string) => console.error(text), sealMaxBytes = SEALED_MAX_BYTES, reportRetryMs = REPORT_RETRY_MS }: ReadActionOptions): ReadActionHandler {
   // In this process, an action id is taken before the first await, so a second delivery while the
   // first is being checked finds it taken. Released when the run ends: by then service-api no
   // longer has it `pending`, or has its results, and that is what turns any later delivery away.
@@ -266,8 +270,30 @@ export function createReadActionHandler({ platform, database, resolveConnection,
       report = { status: "failed", results: { error: { code }, ...(sealed ? { sealed } : {}) }, messages: [message("error", `${slug} failed: ${code}`)] };
     }
 
+    /** Ends the action as REPORT_FAILED, so the requester is not left polling; a failure to say even that is only logged. */
+    const reportFailed = async (): Promise<ReadOutcome> => {
+      try {
+        await platform.updateLinkAction(linkId, actionId, { status: "failed", results: { error: { code: "REPORT_FAILED" } }, messages: [message("error", `${slug} failed: REPORT_FAILED`)] });
+      } catch (again) {
+        log(`[sql-browser] ${slug} ${actionId}: not even its failure could be reported: ${logText(again, secrets)}`);
+      }
+      return { action_id: actionId, status: "failed", code: "REPORT_FAILED", message: `${slug} failed: REPORT_FAILED` };
+    };
+
     // Only the run whose claim is still stored reports: a later claim (a duplicate delivery) wins.
-    const current = await platform.getLinkAction(linkId, actionId);
+    let current: LinkAction | undefined;
+    for (let attempt = 0; current === undefined; attempt++) {
+      try {
+        current = await platform.getLinkAction(linkId, actionId);
+      } catch (error) {
+        const wait = reportRetryMs[attempt];
+        if (wait === undefined) {
+          log(`[sql-browser] ${slug} ${actionId} could not be read back after ${attempt + 1} tries: ${logText(error, secrets)}`);
+          return reportFailed();
+        }
+        await new Promise((resolve) => setTimeout(resolve, wait));
+      }
+    }
     if (current.status !== "in_progress" || record(current.results)?.claim !== token) {
       log(`[sql-browser] ${slug} ${actionId}: another run holds the action now; this result is dropped`);
       return { action_id: actionId, status: "ignored", code: "CLAIM_LOST", message: "another run holds the action; this run's result was dropped" };
@@ -280,12 +306,7 @@ export function createReadActionHandler({ platform, database, resolveConnection,
       // Not answered (the network): the report may have landed, so nothing overwrites it.
       if (!(error instanceof PlatformError)) return { action_id: actionId, status: "failed", code: "REPORT_FAILED", message: `${slug} could not be reported` };
       // Answered with a refusal (too large for the API, or invalid): the requester is told the code, not left polling.
-      try {
-        await platform.updateLinkAction(linkId, actionId, { status: "failed", results: { error: { code: "REPORT_FAILED" } }, messages: [message("error", `${slug} failed: REPORT_FAILED`)] });
-      } catch (again) {
-        log(`[sql-browser] ${slug} ${actionId}: not even its failure could be reported: ${logText(again, secrets)}`);
-      }
-      return { action_id: actionId, status: "failed", code: "REPORT_FAILED", message: `${slug} failed: REPORT_FAILED` };
+      return reportFailed();
     }
     log(`[sql-browser] ${slug} ${actionId} ${outcome.status}`);
     const code = outcome.status === "failed" ? (outcome.results!.error as { code: string }).code : undefined;

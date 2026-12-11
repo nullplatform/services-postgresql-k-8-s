@@ -393,6 +393,49 @@ describe("read actions: one run reports", () => {
   });
 });
 
+describe("read actions: the read-back before the report", () => {
+  /** A service-api whose reads of the action answer HTTP 503 from the `from`-th one on (the first is the handler's own check), `times` times. */
+  async function flakyReadBack(from: number, times: number) {
+    const { PlatformError } = await import("../src/platform");
+    const api = setup();
+    let reads = 0;
+    const platform = {
+      getLinkAction: async () => {
+        reads += 1;
+        if (reads >= from && reads < from + times) throw new PlatformError("GET /link/lnk-1/action/act-1 answered HTTP 503", 502);
+        return structuredClone(api.stored);
+      },
+      getLink: async () => LINK,
+      listLinkActionSpecifications: async () => SPECS,
+      isActionGranted: async () => true,
+      updateLinkAction: async (_l: string, _a: string, report: LinkActionReport) => {
+        api.reports.push(structuredClone(report));
+        if (report.status) api.stored.status = report.status;
+        api.stored.results = merge(api.stored.results ?? {}, report.results ?? {});
+      },
+    } as unknown as Platform;
+    const database: Database = { describe: async () => DESCRIPTION, query: async () => ANSWER };
+    const handler = createReadActionHandler({ platform, database, resolveConnection: async () => CONNECTION, log: () => {}, reportRetryMs: [0, 0, 0] });
+    return { ...api, handler, reads: () => reads };
+  }
+
+  test("a read-back that keeps failing ends the action as REPORT_FAILED instead of leaving it in_progress", async () => {
+    const api = await flakyReadBack(2, Infinity);
+    expect(await api.handler(api.payload)).toMatchObject({ status: "failed", code: "REPORT_FAILED" });
+    expect(api.reads()).toBe(5);
+    expect(api.reports.map((report) => report.status)).toEqual(["in_progress", "failed"]);
+    expect(api.stored).toMatchObject({ status: "failed", results: { error: { code: "REPORT_FAILED" } } });
+  });
+
+  test("a read-back that fails once is tried again, and the result is reported", async () => {
+    const api = await flakyReadBack(2, 1);
+    expect(await api.handler(api.payload)).toMatchObject({ status: "success" });
+    expect(api.reads()).toBe(3);
+    expect(api.reports.map((report) => report.status)).toEqual(["in_progress", "success"]);
+    expect(api.open()).toMatchObject({ ok: true, data: ANSWER });
+  });
+});
+
 describe("read actions: at most once", () => {
   test("a read that ran, set back to pending (its claim nulled or not): left alone with ACTION_ALREADY_RUN, as it is, run once", async () => {
     for (const rearm of [{}, { claim: null }]) {

@@ -86,6 +86,13 @@ interface Options {
 
 export const DEFAULT_LINK_SECRETS_QUERY = "include_secret_attributes=true";
 
+/**
+ * The waits before each new try of a run's last calls to service-api (reading the action back,
+ * reporting on it). By then the statement has run, and those calls are the only thing that tells the
+ * requester: one lost to a passing error would leave the action in_progress.
+ */
+export const REPORT_RETRY_MS: readonly number[] = [1_000, 3_000, 9_000];
+
 export function createPlatform({ apiUrl = "https://api.nullplatform.com", apiKey, linkSecretsQuery = DEFAULT_LINK_SECRETS_QUERY, fetchImpl = fetch, cacheTtlMs = 60_000, specificationTtlMs = 3_600_000, now = Date.now }: Options): Platform {
   const base = apiUrl.replace(/\/$/, "");
   let session: { token: string; expiresAt: number } | null = null;

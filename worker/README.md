@@ -208,6 +208,8 @@ reads, it runs at most once: an action that already has results is left alone (`
      message, SQLSTATE and position (only the requester can read them).
    - A final PATCH that service-api answers with an error (too large, invalid) becomes `failed` with
      `REPORT_FAILED`, so the plugin is not left polling; one that got no answer is not overwritten.
+   - The read-back is tried again after 1, 3 and 9 seconds; an action that still cannot be read becomes `failed` with
+     `REPORT_FAILED` too.
 
 | Code | Where | When |
 |---|---|---|
@@ -221,7 +223,7 @@ reads, it runs at most once: an action that already has results is left alone (`
 | `QUERY_TIMEOUT`, `QUERY_CANCELED` | `results.error.code` | `statement_timeout`, or a cancel on the server |
 | `DATABASE_UNREACHABLE` | `results.error.code` | the connection could not be opened or was lost |
 | `RESULT_TOO_LARGE` | `results.error.code` | the sealed plaintext would pass 512 KiB |
-| `REPORT_FAILED` | `results.error.code` | service-api refused the final report |
+| `REPORT_FAILED` | `results.error.code` | service-api refused the final report, or the action could not be read back before it |
 | `WORKER`, `PLATFORM`, connection resolver codes | `results.error.code` | anything else after the claim |
 
 ## Sealed results v1 (`src/seal.ts`)
