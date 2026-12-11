@@ -107,6 +107,16 @@ describe("run-statement", () => {
     expect(ran[0]!.mode).toBe("write");
   });
 
+  test("a write that reads as a read runs as a write when declared destructive, and read-only when declared write", async () => {
+    const sql = "with added as (insert into tasks (title) values ('a') returning id) select * from added";
+    const destructive = setup({ parameters: { sql, kind: "destructive" } });
+    expect((await destructive.handler(destructive.payload)).status).toBe("success");
+    expect(destructive.ran).toEqual([{ sql, mode: "write" }]);
+    const write = setup({ parameters: { sql, kind: "write" } });
+    await write.handler(write.payload);
+    expect(write.ran).toEqual([{ sql, mode: "read" }]);
+  });
+
   test("leaves alone an action that is not pending, not run-statement, or on a link that is not ready", async () => {
     for (const [action, link] of [
       [{ status: "pending_create", parameters: { sql: "delete from t", kind: "destructive" } }, LINK],

@@ -98,7 +98,11 @@ async function verify(platform: Platform, linkId: string, actionId: string): Pro
   }
   // Nobody to ask the permissions for: refused, like a request with no user.
   if (typeof action.created_by !== "string" || !action.created_by) throw new CommandError(`action ${actionId} names no user who created it`, 403, "STATEMENT_ACCESS_DENIED");
-  return { link, sql, kind: kind as StatementKind, runAs: found.kind === "read" ? "read" : "write", createdBy: action.created_by };
+  // A statement that reads as a read runs in a read-only transaction, unless the action declares it
+  // destructive: a write the classifier does not see (`WITH … INSERT`, a function that writes) then
+  // runs under the destructive rules. Declared `write`, it stays read-only, and a write fails.
+  const runAs = kind === "destructive" || found.kind !== "read" ? "write" : "read";
+  return { link, sql, kind: kind as StatementKind, runAs, createdBy: action.created_by };
 }
 
 /**
