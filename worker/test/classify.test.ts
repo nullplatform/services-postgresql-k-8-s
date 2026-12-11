@@ -100,6 +100,7 @@ describe("classify", () => {
     // SQL given as a string runs where the lexer cannot see it.
     ["select query_to_xml('select pg_terminate_backend(1)', true, true, '')", "query_to_xml()"],
     ["select * from ts_stat('select to_tsvector(body) from notes')", "ts_stat()"],
+    ["select ts_rewrite('a & b'::tsquery, 'select target, substitute from aliases')", "ts_rewrite()"],
   ])("a call that acts on the server or other sessions is destructive: %s", (sql, reason) => {
     expect(classify(sql)).toMatchObject({ kind: "destructive", reasons: expect.arrayContaining([reason]) });
   });
