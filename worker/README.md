@@ -222,6 +222,8 @@ reads, it runs at most once: an action that already has results is left alone (`
 | `SEVERAL_STATEMENTS` | `results.error.code` | more than one statement in the text |
 | `QUERY_TIMEOUT`, `QUERY_CANCELED` | `results.error.code` | `statement_timeout`, or a cancel on the server |
 | `DATABASE_UNREACHABLE` | `results.error.code` | the connection could not be opened or was lost |
+| `ROLE_NOT_SUPPORTED` | `results.error.code` | the link's database role is a superuser (a link with admin access): see [Read-only](#read-only-what-enforces-it-and-what-it-does-not-cover) |
+| `ROLE_CHECK_FAILED` | `results.error.code` | the link's database role could not be checked, so nothing ran |
 | `RESULT_TOO_LARGE` | `results.error.code` | the sealed plaintext would pass 512 KiB |
 | `REPORT_FAILED` | `results.error.code` | service-api refused the final report, or the action could not be read back before it |
 | `WORKER`, `PLATFORM`, connection resolver codes | `results.error.code` | anything else after the claim |
@@ -275,8 +277,13 @@ BEGIN TRANSACTION READ ONLY; SET LOCAL statement_timeout = <budget>; SET LOCAL b
 ROLLBACK
 ```
 
-and the connection is closed, whatever happened. That gives, with a test for each (`test/postgres.test.ts`, run as the
-**superuser** so that only the transaction stands in the way):
+and the connection is closed, whatever happened. Before the caller's statement, inside that transaction, the worker
+checks the role it connected as: **links with admin access are not supported by the explorer**. A role that is a
+superuser, or a member of one, is refused with `ROLE_NOT_SUPPORTED` for all three actions, and a check that cannot be
+made refuses too (`ROLE_CHECK_FAILED`); either way the statement does not run.
+
+The transaction gives, with a test for each (`test/postgres.test.ts`, run as the **superuser** with the role check
+turned off, so that only the transaction stands in the way):
 
 - **Writes are refused by PostgreSQL**: `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, every `CREATE`/`ALTER`/`DROP`,
   `GRANT`, temporary tables, `COPY … FROM`, and writes hidden in a CTE, `SELECT … INTO`, `EXPLAIN ANALYZE` or a `DO` block.

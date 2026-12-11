@@ -296,6 +296,8 @@ describe("run-statement", () => {
       [new QueryError("canceling statement due to statement timeout (statements may run for 10000 ms)", 408, "QUERY_TIMEOUT"), "QUERY_TIMEOUT", "the statement ran past its time limit (statements may run for 10000 ms)"],
       [new QueryError("could not connect to the database: getaddrinfo ENOTFOUND db.internal", 424, "DATABASE_UNREACHABLE"), "DATABASE_UNREACHABLE", "the database could not be reached, or the connection to it was lost"],
       [new QueryError('function raised "customer 42 is ana@example.com"', 400, "QUERY_FAILED", undefined, "P0001"), "QUERY_FAILED", "the database refused the statement: an error raised by a function (SQLSTATE P0001)"],
+      [new QueryError("the query explorer does not run with a superuser role: use a link without admin access", 422, "ROLE_NOT_SUPPORTED"), "ROLE_NOT_SUPPORTED", "the query explorer does not run with a superuser role: use a link without admin access"],
+      [new QueryError("the link's database role could not be checked: permission denied", 424, "ROLE_CHECK_FAILED"), "ROLE_CHECK_FAILED", "the link's database role could not be checked"],
       [new Error("socket hang up at 10.0.0.7"), "WORKER", "the worker failed while running the statement"],
     ])("keeps a message the worker wrote for %s", async (fail, code, text) => {
       const { handler, payload, reports } = setup({ parameters: { sql: "delete from t", kind: "destructive" } }, { fail });

@@ -15,7 +15,9 @@
  * statement and the reading of its rows succeeded; anything else rolls back.
  *
  * and the connection is closed whatever happened. What that does and does not stop is in the
- * README; the real boundary is the database role the link connects as.
+ * README; the real boundary is the database role the link connects as. So before the caller's
+ * statement, inside the same transaction, the role is checked (checkRole): a superuser role, or
+ * one that can become a superuser, is refused, and so is a role the check cannot read.
  */
 import pg from "pg";
 import Cursor from "pg-cursor";
@@ -135,6 +137,11 @@ interface Options {
   deadlineMs?: number;
   maxTables?: number;
   maxColumns?: number;
+  /**
+   * Lets a superuser role run (checkRole is skipped). Only the integration tests set it, to show
+   * that the read-only transaction refuses a write on its own; the worker never does.
+   */
+  allowSuperuser?: boolean;
   now?: () => number;
   /** Where what the driver said about a failed connection goes: the worker's log, never the answer. */
   warn?: (message: string) => void;
@@ -153,6 +160,38 @@ const READ_ONLY_TRANSACTION = "25006";
 /** `syntax_error`, raised by this server routine when one request carries several statements. The routine's name does not change with the server's language; the message does. */
 const SYNTAX_ERROR = "42601";
 const SEVERAL_STATEMENTS_ROUTINE = "exec_parse_message";
+
+/** Class 57, operator intervention: a cancel, the statement timeout, a server shutting down. */
+const OPERATOR_INTERVENTION = "57";
+
+/**
+ * Whether the session's role is a superuser, or a member of one (it could SET ROLE to it): true for
+ * any of them. The role itself counts as its own member.
+ */
+export const ROLE_CHECK = "SELECT pg_catalog.bool_or(r.rolsuper) FROM pg_catalog.pg_roles AS r WHERE pg_catalog.pg_has_role(session_user, r.oid, 'MEMBER')";
+
+/** What checkRole needs of a connection. */
+export interface RoleCheckClient {
+  query(config: { text: string; rowMode: "array"; types: pg.CustomTypesConfig }): Promise<{ rows: unknown[][] }>;
+}
+
+/**
+ * The query explorer does not run with a superuser role: a link with admin access is refused
+ * (ROLE_NOT_SUPPORTED). A check that does not answer `f` refuses too (ROLE_CHECK_FAILED); a
+ * connection lost or a statement canceled meanwhile keeps its own code.
+ */
+export async function checkRole(client: RoleCheckClient): Promise<void> {
+  let rows: unknown[][];
+  try {
+    ({ rows } = await client.query({ text: ROLE_CHECK, rowMode: "array", types: RAW_TEXT }));
+  } catch (error) {
+    if (error instanceof pg.DatabaseError && !error.code?.startsWith(OPERATOR_INTERVENTION)) throw new QueryError(`the link's database role could not be checked: ${error.message}`, 424, "ROLE_CHECK_FAILED");
+    throw error;
+  }
+  const superuser = rows[0]?.[0];
+  if (superuser === "t") throw new QueryError("the query explorer does not run with a superuser role: use a link without admin access", 422, "ROLE_NOT_SUPPORTED");
+  if (superuser !== "f") throw new QueryError("the link's database role could not be checked", 424, "ROLE_CHECK_FAILED");
+}
 
 /** A SQLSTATE: five digits or capital letters. */
 const SQLSTATE = /^[0-9A-Z]{5}$/;
@@ -219,6 +258,7 @@ export function createPostgres({
   deadlineMs = connectTimeoutMs + 2 * statementTimeoutMs + 5000,
   maxTables = DESCRIBE_MAX_TABLES,
   maxColumns = DESCRIBE_MAX_COLUMNS,
+  allowSuperuser = false,
   now = Date.now,
   warn = (message: string) => console.error(message),
 }: Options = {}): Database {
@@ -276,6 +316,7 @@ export function createPostgres({
       let committed = false;
       try {
         await client.query(opening(mode));
+        if (!allowSuperuser) await checkRole(client);
         const result = await work(client, abandon);
         if (mode === "write") {
           await client.query("COMMIT");

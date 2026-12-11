@@ -1,14 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import pg from "pg";
 import { builtinTypeName } from "../src/cells";
-import { DEFAULT_RESULT_MAX_BYTES, DEFAULT_STATEMENT_TIMEOUT_MS, DESCRIBE_MAX_COLUMNS, DESCRIBE_MAX_TABLES, QueryError, createPostgres } from "../src/postgres";
+import { DEFAULT_RESULT_MAX_BYTES, DEFAULT_STATEMENT_TIMEOUT_MS, DESCRIBE_MAX_COLUMNS, DESCRIBE_MAX_TABLES, QueryError, type RoleCheckClient, checkRole, createPostgres } from "../src/postgres";
 import { asAdmin, db, integration } from "./database";
 
 // Against the local database (dev/setup.sh): `shop`, seeded by dev/seed.sql. `db.readOnly` is
-// the role the browser connects as; `db.admin` is the superuser, used where the point is that the
-// read-only TRANSACTION refuses a write the ROLE would be allowed to make.
+// the role the browser connects as; `db.admin` is the superuser, used through `asSuperuser` where
+// the point is that the read-only TRANSACTION refuses a write the ROLE would be allowed to make.
 
 const postgres = createPostgres();
+/** The worker refuses a superuser role (checkRole); this one lets it run, for the tests above. */
+const asSuperuser = createPostgres({ allowSuperuser: true });
 
 const failure = async (work: Promise<unknown>): Promise<QueryError> => {
   try {
@@ -60,7 +62,7 @@ integration("describe-database", () => {
   });
 
   test("no system schema is listed, for the superuser either", async () => {
-    const described = await postgres.describe(db.admin);
+    const described = await asSuperuser.describe(db.admin);
     expect(described.schemas.map((schema) => schema.name)).toEqual(["analytics", "public"]);
   });
 
@@ -288,7 +290,7 @@ integration("run-query: read-only, by the database", () => {
   // As the superuser: nothing but the transaction stands in the way of these.
   // READ_ONLY: the statement would write. SEVERAL_STATEMENTS: the text holds more than one. Anything else the database refuses is QUERY_FAILED.
   const refused = async (sql: string, message: RegExp | string, code = "READ_ONLY") => {
-    const error = await failure(postgres.query(db.admin, sql, 200));
+    const error = await failure(asSuperuser.query(db.admin, sql, 200));
     expect({ sql, status: error.status, code: error.code }).toEqual({ sql, status: 400, code });
     if (typeof message === "string") expect(error.message).toBe(message);
     else expect(error.message).toMatch(message);
@@ -296,7 +298,7 @@ integration("run-query: read-only, by the database", () => {
   };
 
   test("the statement runs in a read-only transaction", async () => {
-    expect((await postgres.query(db.admin, "SELECT current_setting('transaction_read_only'), current_setting('statement_timeout'), current_setting('bytea_output'), current_setting('standard_conforming_strings'), current_user::text", 10)).rows).toEqual([["on", "10s", "hex", "on", "postgres"]]);
+    expect((await asSuperuser.query(db.admin, "SELECT current_setting('transaction_read_only'), current_setting('statement_timeout'), current_setting('bytea_output'), current_setting('standard_conforming_strings'), current_user::text", 10)).rows).toEqual([["on", "10s", "hex", "on", "postgres"]]);
     expect(DEFAULT_STATEMENT_TIMEOUT_MS).toBe(10_000);
   });
 
@@ -346,10 +348,10 @@ integration("run-query: read-only, by the database", () => {
 
   test("a lone COMMIT, ROLLBACK or SET TRANSACTION READ WRITE ends the request with nothing to follow it", async () => {
     // Each is the request's only statement: the transaction it frees or opens for writing is closed with the connection.
-    expect(await postgres.query(db.admin, "COMMIT", 200)).toMatchObject({ command: "COMMIT", rows: [] });
-    expect(await postgres.query(db.admin, "ROLLBACK", 200)).toMatchObject({ command: "ROLLBACK", rows: [] });
-    expect(await postgres.query(db.admin, "SET TRANSACTION READ WRITE", 200)).toMatchObject({ command: "SET", rows: [] });
-    expect(await postgres.query(db.admin, "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE", 200)).toMatchObject({ command: "SET" });
+    expect(await asSuperuser.query(db.admin, "COMMIT", 200)).toMatchObject({ command: "COMMIT", rows: [] });
+    expect(await asSuperuser.query(db.admin, "ROLLBACK", 200)).toMatchObject({ command: "ROLLBACK", rows: [] });
+    expect(await asSuperuser.query(db.admin, "SET TRANSACTION READ WRITE", 200)).toMatchObject({ command: "SET", rows: [] });
+    expect(await asSuperuser.query(db.admin, "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE", 200)).toMatchObject({ command: "SET" });
     expect(await snapshot()).toEqual(SEEDED);
     // The next request is a new connection in a new read-only transaction.
     await refused("CREATE TABLE escaped (i integer)", "cannot execute CREATE TABLE in a read-only transaction");
@@ -535,6 +537,48 @@ integration("run-query: connections", () => {
   test("the timeout must be a positive integer: it is written into the transaction's opening", () => {
     for (const statementTimeoutMs of [0, -1, 1.5, Number.NaN, Number("10s")]) expect(() => createPostgres({ statementTimeoutMs })).toThrow(/statementTimeoutMs must be a positive integer/);
     expect(() => createPostgres({ connectTimeoutMs: Number.NaN })).toThrow(/connectTimeoutMs must be a positive integer/);
+  });
+});
+
+integration("the link's role", () => {
+  test("a superuser role is refused before anything runs, for a description, a read and a write", async () => {
+    for (const request of [() => postgres.describe(db.admin), () => postgres.query(db.admin, "SELECT 1", 10), () => postgres.query(db.admin, "DELETE FROM order_items", 10, "write")]) {
+      expect(await failure(request())).toMatchObject({ status: 422, code: "ROLE_NOT_SUPPORTED", message: "the query explorer does not run with a superuser role: use a link without admin access" });
+    }
+    expect(await snapshot()).toEqual(SEEDED);
+  });
+
+  test("a role that is a member of a superuser role is refused too", async () => {
+    const password = "member-password-0001";
+    await asAdmin("DROP ROLE IF EXISTS explorer_member");
+    await asAdmin("DROP ROLE IF EXISTS explorer_admins");
+    await asAdmin("CREATE ROLE explorer_admins NOLOGIN SUPERUSER");
+    await asAdmin(`CREATE ROLE explorer_member LOGIN PASSWORD '${password}' IN ROLE explorer_admins`);
+    try {
+      expect(await failure(postgres.query({ ...db.readOnly, user: "explorer_member", password }, "SELECT 1", 10))).toMatchObject({ code: "ROLE_NOT_SUPPORTED" });
+    } finally {
+      await asAdmin("DROP ROLE explorer_member");
+      await asAdmin("DROP ROLE explorer_admins");
+    }
+  });
+
+  test("the browser's own role runs", async () => {
+    expect((await postgres.query(db.readOnly, "SELECT 1", 10)).rows).toEqual([[1]]);
+  });
+});
+
+describe("postgres: the role check, against a fake connection", () => {
+  const answering = (rows: unknown[][]): RoleCheckClient => ({ query: async () => ({ rows }) });
+
+  test("a role flagged superuser is ROLE_NOT_SUPPORTED; any other role passes", async () => {
+    expect(await failure(checkRole(answering([["t"]])))).toMatchObject({ status: 422, code: "ROLE_NOT_SUPPORTED" });
+    expect(await checkRole(answering([["f"]]))).toBeUndefined();
+  });
+
+  test("an answer that is not t or f, or a check the database refuses, is ROLE_CHECK_FAILED", async () => {
+    for (const rows of [[], [[null]], [["yes"]]]) expect(await failure(checkRole(answering(rows)))).toMatchObject({ status: 424, code: "ROLE_CHECK_FAILED" });
+    const refused = Object.assign(new pg.DatabaseError("permission denied for view pg_roles", 0, "error"), { code: "42501" });
+    expect(await failure(checkRole({ query: async () => Promise.reject(refused) }))).toMatchObject({ status: 424, code: "ROLE_CHECK_FAILED" });
   });
 });
 

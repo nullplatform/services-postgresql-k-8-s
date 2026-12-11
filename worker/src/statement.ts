@@ -193,6 +193,10 @@ function failure(error: unknown): { code: string; message: string } {
         return { code: error.code, message: "the text holds more than one statement" };
       case "DATABASE_UNREACHABLE":
         return { code: error.code, message: "the database could not be reached, or the connection to it was lost" };
+      case "ROLE_NOT_SUPPORTED":
+        return { code: error.code, message: "the query explorer does not run with a superuser role: use a link without admin access" };
+      case "ROLE_CHECK_FAILED":
+        return { code: error.code, message: "the link's database role could not be checked" };
       default:
         return { code: error.code, message: "the statement failed" };
     }
