@@ -206,10 +206,10 @@ reads, it runs at most once: an action that already has results is left alone (`
    - `{ status: failed, results: { error: { code }, sealed }, messages: ["run-query failed: <CODE>"] }`, where the
      sealed payload is `{ ok: false, error: { status, code, message, sqlstate?, position? } }` with the database's own
      message, SQLSTATE and position (only the requester can read them).
-   - A final PATCH that service-api answers with an error (too large, invalid) becomes `failed` with
-     `REPORT_FAILED`, so the plugin is not left polling; one that got no answer is not overwritten.
-   - The read-back is tried again after 1, 3 and 9 seconds; an action that still cannot be read becomes `failed` with
-     `REPORT_FAILED` too.
+   - The read-back and the final PATCH are each tried again after 1, 3 and 9 seconds.
+   - A final PATCH that service-api still answers with an error (too large, invalid) becomes `failed` with
+     `REPORT_FAILED`, so the plugin is not left polling; one whose last try got no answer is not overwritten.
+   - An action that still cannot be read back becomes `failed` with `REPORT_FAILED` too.
 
 | Code | Where | When |
 |---|---|---|

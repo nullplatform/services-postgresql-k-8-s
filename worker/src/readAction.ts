@@ -24,8 +24,9 @@
  *      rows; describe-database lists the user schemas.
  *   5. the result, or the error with the database's own words, is SEALED to the reply key
  *      (seal.ts) and reported only if the action is still `in_progress` with this run's claim. The
- *      action is read back with the report's retries; one that cannot be read back is reported
- *      as REPORT_FAILED, so it does not stay `in_progress`.
+ *      read-back and the report are each tried again with REPORT_RETRY_MS's waits; an action that
+ *      cannot be read back, or whose report keeps being refused, is reported as REPORT_FAILED, so
+ *      it does not stay `in_progress`.
  *
  * What stays in clear on the action, readable by anyone with `service:action:read` on the link: its
  * parameters (the SQL text, the limit, the reply key, which is a public key), its creator, status
@@ -194,7 +195,7 @@ export interface ReadActionOptions {
   log?: (text: string) => void;
   /** The most bytes of plaintext one sealed result holds (SEALED_MAX_BYTES); the tests lower it. */
   sealMaxBytes?: number;
-  /** The waits before each new try of the read-back before the final report (REPORT_RETRY_MS); the tests use zeros. */
+  /** The waits before each new try of the read-back and of the final report (REPORT_RETRY_MS); the tests use zeros. */
   reportRetryMs?: readonly number[];
 }
 
@@ -299,14 +300,21 @@ export function createReadActionHandler({ platform, database, resolveConnection,
       return { action_id: actionId, status: "ignored", code: "CLAIM_LOST", message: "another run holds the action; this run's result was dropped" };
     }
     const outcome = report!;
-    try {
-      await platform.updateLinkAction(linkId, actionId, outcome);
-    } catch (error) {
-      log(`[sql-browser] ${slug} ${actionId} could not be reported: ${logText(error, secrets)}`);
-      // Not answered (the network): the report may have landed, so nothing overwrites it.
-      if (!(error instanceof PlatformError)) return { action_id: actionId, status: "failed", code: "REPORT_FAILED", message: `${slug} could not be reported` };
-      // Answered with a refusal (too large for the API, or invalid): the requester is told the code, not left polling.
-      return reportFailed();
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await platform.updateLinkAction(linkId, actionId, outcome);
+        break;
+      } catch (error) {
+        const wait = reportRetryMs[attempt];
+        if (wait === undefined) {
+          log(`[sql-browser] ${slug} ${actionId} could not be reported after ${attempt + 1} tries: ${logText(error, secrets)}`);
+          // Not answered (the network): the report may have landed, so nothing overwrites it.
+          if (!(error instanceof PlatformError)) return { action_id: actionId, status: "failed", code: "REPORT_FAILED", message: `${slug} could not be reported` };
+          // Answered with a refusal (too large for the API, or invalid): the requester is told the code, not left polling.
+          return reportFailed();
+        }
+        await new Promise((resolve) => setTimeout(resolve, wait));
+      }
     }
     log(`[sql-browser] ${slug} ${actionId} ${outcome.status}`);
     const code = outcome.status === "failed" ? (outcome.results!.error as { code: string }).code : undefined;

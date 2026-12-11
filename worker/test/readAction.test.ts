@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { DatabaseConnection } from "../src/connection";
-import type { Link, LinkAction, LinkActionReport, Platform } from "../src/platform";
+import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError } from "../src/platform";
 import { type Database, type DatabaseDescription, QueryError, type QueryResult, type TransactionMode } from "../src/postgres";
 import { LINK_PERMISSION, createReadActionHandler, fitRows, isReadActionPayload } from "../src/readAction";
 import { type Sealed, type SealedPayload, createReplyKey, openSealed } from "../src/seal";
@@ -368,8 +368,7 @@ describe("read actions: one run reports", () => {
     expect(reports).toHaveLength(2);
   });
 
-  test("a final report the API refuses becomes REPORT_FAILED, so the requester is not left polling", async () => {
-    const { PlatformError } = await import("../src/platform");
+  test("a final report the API keeps refusing becomes REPORT_FAILED after four tries, so the requester is not left polling", async () => {
     const api = setup();
     let calls = 0;
     const platform = {
@@ -386,9 +385,10 @@ describe("read actions: one run reports", () => {
       },
     } as unknown as Platform;
     const database: Database = { describe: async () => DESCRIPTION, query: async () => ANSWER };
-    const handler = createReadActionHandler({ platform, database, resolveConnection: async () => CONNECTION, log: () => {} });
+    const handler = createReadActionHandler({ platform, database, resolveConnection: async () => CONNECTION, log: () => {}, reportRetryMs: [0, 0, 0] });
     expect(await handler(api.payload)).toMatchObject({ status: "failed", code: "REPORT_FAILED" });
-    expect(calls).toBe(3);
+    // The claim, four tries of the result, then REPORT_FAILED.
+    expect(calls).toBe(6);
     expect(api.stored).toMatchObject({ status: "failed", results: { error: { code: "REPORT_FAILED" } } });
   });
 });
@@ -396,7 +396,6 @@ describe("read actions: one run reports", () => {
 describe("read actions: the read-back before the report", () => {
   /** A service-api whose reads of the action answer HTTP 503 from the `from`-th one on (the first is the handler's own check), `times` times. */
   async function flakyReadBack(from: number, times: number) {
-    const { PlatformError } = await import("../src/platform");
     const api = setup();
     let reads = 0;
     const platform = {
@@ -433,6 +432,47 @@ describe("read actions: the read-back before the report", () => {
     expect(api.reads()).toBe(3);
     expect(api.reports.map((report) => report.status)).toEqual(["in_progress", "success"]);
     expect(api.open()).toMatchObject({ ok: true, data: ANSWER });
+  });
+});
+
+describe("read actions: the final report's retries", () => {
+  /** A service-api whose final PATCHes (the ones with the result) throw `error`, `times` times. */
+  function flakyReport(times: number, error: Error) {
+    const api = setup();
+    let tries = 0;
+    const platform = {
+      getLinkAction: async () => structuredClone(api.stored),
+      getLink: async () => LINK,
+      listLinkActionSpecifications: async () => SPECS,
+      isActionGranted: async () => true,
+      updateLinkAction: async (_l: string, _a: string, report: LinkActionReport) => {
+        if (report.status === "success" && tries++ < times) throw error;
+        api.reports.push(structuredClone(report));
+        if (report.status) api.stored.status = report.status;
+        api.stored.results = merge(api.stored.results ?? {}, report.results ?? {});
+      },
+    } as unknown as Platform;
+    const database: Database = { describe: async () => DESCRIPTION, query: async () => ANSWER };
+    const handler = createReadActionHandler({ platform, database, resolveConnection: async () => CONNECTION, log: () => {}, reportRetryMs: [0, 0, 0] });
+    return { ...api, handler, tries: () => tries };
+  }
+
+  test.each([
+    ["HTTP 503", new PlatformError("PATCH /link/lnk-1/action/act-1 answered HTTP 503", 502)],
+    ["no answer", new Error("socket hang up")],
+  ])("a final report lost once (%s) is tried again, and the result is reported", async (_case, error) => {
+    const api = flakyReport(1, error);
+    expect(await api.handler(api.payload)).toMatchObject({ status: "success" });
+    expect(api.tries()).toBe(2);
+    expect(api.reports.map((report) => report.status)).toEqual(["in_progress", "success"]);
+    expect(api.open()).toMatchObject({ ok: true, data: ANSWER });
+  });
+
+  test("a final report that never gets an answer is not overwritten, after four tries", async () => {
+    const api = flakyReport(Infinity, new Error("socket hang up"));
+    expect(await api.handler(api.payload)).toMatchObject({ status: "failed", code: "REPORT_FAILED" });
+    expect(api.tries()).toBe(4);
+    expect(api.reports.map((report) => report.status)).toEqual(["in_progress"]);
   });
 });
 
