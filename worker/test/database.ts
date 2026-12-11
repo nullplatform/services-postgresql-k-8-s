@@ -1,9 +1,9 @@
 /**
  * The local database, for the integration tests: the two URLs of dev/.env (or of the
  * environment), and whether the database answers. When it does not, the integration suites are
- * skipped and say why; `dev/setup.sh` starts it.
+ * skipped and say why (in CI, where the workflow starts it, they fail); `dev/setup.sh` starts it.
  */
-import { describe } from "bun:test";
+import { describe, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import pg from "pg";
@@ -56,8 +56,15 @@ export const unreachable: string | undefined = typeof probed === "string" ? prob
 /** Only read inside `integration` suites: they do not run without it. */
 export const db = probed as TestDatabase;
 
-/** A suite that needs the database: skipped, with the reason on stderr, when it is not there. */
+/**
+ * A suite that needs the database: skipped, with the reason on stderr, when it is not there. In CI
+ * (`CI` set), where the workflow starts the database, a missing one fails the suite instead.
+ */
 export function integration(name: string, suite: () => void): void {
+  if (unreachable && process.env.CI) {
+    describe(name, () => test("reaches the database", () => { throw new Error(unreachable); }));
+    return;
+  }
   if (unreachable) console.warn(`[integration] SKIPPED "${name}": ${unreachable}`);
   describe.skipIf(Boolean(unreachable))(name, suite);
 }

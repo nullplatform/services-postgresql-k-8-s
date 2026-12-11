@@ -25,6 +25,9 @@ jobs:
         with:
           bun-version: 1.4.2
       - run: bun install --frozen-lockfile
+      # The integration suites' database: postgres:16 in Docker, seeded with dev/seed.sql; the
+      # tests read its URLs from dev/.env. Without it they fail here (test/database.ts).
+      - run: bash dev/setup.sh
       - run: bun run test
       - run: bun run typecheck
       - run: bun run lint

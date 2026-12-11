@@ -337,7 +337,7 @@ On the query explorer's pin, the agent's key reads the action and PATCHes it (se
 ```bash
 bun install
 dev/setup.sh        # the local database: container sql-browser-postgres, 127.0.0.1:55440, database shop; writes dev/.env
-bun run test        # unit + integration against that database (the integration suites skip, saying why, without it)
+bun run test        # unit + integration against that database (the integration suites skip, saying why, without it; in CI they fail)
 bun run typecheck
 bun run lint
 ```
