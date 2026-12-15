@@ -13,7 +13,7 @@ import { type Mirror, bridgeConfigOf } from "./bridge";
 import { ConnectionConfigError, configuredResolver } from "./connection";
 import { createPlatform } from "./platform";
 import { createWorker, leaveAlone } from "./plugin";
-import { DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_STATEMENT_TIMEOUT_MS, createPostgres } from "./postgres";
+import { DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_MAX_CONCURRENT, DEFAULT_ROW_MAX_BYTES, DEFAULT_STATEMENT_TIMEOUT_MS, createPostgres } from "./postgres";
 import { type ReadActionHandler, createReadActionHandler } from "./readAction";
 import { type StatementHandler, createStatementHandler } from "./statement";
 
@@ -51,6 +51,8 @@ if (resolver) {
   const database = createPostgres({
     statementTimeoutMs: Number(env.SQL_BROWSER_STATEMENT_TIMEOUT_MS ?? DEFAULT_STATEMENT_TIMEOUT_MS),
     connectTimeoutMs: Number(env.SQL_BROWSER_CONNECT_TIMEOUT_MS ?? DEFAULT_CONNECT_TIMEOUT_MS),
+    rowMaxBytes: Number(env.SQL_BROWSER_ROW_MAX_BYTES ?? DEFAULT_ROW_MAX_BYTES),
+    maxConcurrent: Number(env.SQL_BROWSER_MAX_CONCURRENT_REQUESTS ?? DEFAULT_MAX_CONCURRENT),
   });
   read = createReadActionHandler({ platform, database, resolveConnection: resolver.resolve });
   statement = createStatementHandler({ platform, database, resolveConnection: resolver.resolve });

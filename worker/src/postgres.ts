@@ -12,13 +12,20 @@
  *
  * A write (`mode: "write"`, which the handler allows only after classify.ts and, for what is
  * destructive, an approval) runs the same way inside READ WRITE and ends in COMMIT, only when the
- * statement and the reading of its rows succeeded; anything else rolls back.
+ * statement ran to its end and the reading of its rows succeeded; anything else rolls back. A read
+ * stops at `limit + 1` rows; a write does not, since the rows it never produces would never run what
+ * they call: past the answer's rows, it reads the rest and drops it.
  *
  * and the connection is closed whatever happened. What that does and does not stop is in the
  * README; the real boundary is the database role the link connects as. So before the caller's
  * statement, inside the same transaction, the role is checked (checkRole): a superuser role, or
  * one that can become a superuser, is refused, and so is a role the check cannot read.
+ *
+ * Memory: each row is read into the answer (or dropped) as it arrives, and the bytes of each
+ * message the database sends are counted on the socket, before the driver holds the message whole
+ * (rowMaxBytes). At most `maxConcurrent` requests hold a connection at once.
  */
+import net from "node:net";
 import pg from "pg";
 import Cursor from "pg-cursor";
 import { type Cell, builtinTypeName, readCell, typeNameOf } from "./cells";
@@ -36,7 +43,7 @@ export interface QueryResult {
   rows: Cell[][];
   /** How many rows this answer holds. */
   row_count: number;
-  /** The statement had more rows than `limit`, or the answer reached its size cap. */
+  /** The statement had more rows than `limit`, or the answer reached its size cap. A write still ran to its end. */
   truncated: boolean;
   /**
    * The cells whose text was cut (cells.ts, CELL_MAX), each as `[row, column, length]`: its place in
@@ -46,12 +53,12 @@ export interface QueryResult {
   cut_cells: Array<[row: number, column: number, length: number]>;
   /** From sending the statement to reading its last row, in milliseconds. */
   elapsed_ms: number;
-  /** A write's rows inserted, updated or deleted, from its command tag; null for a read or a statement stopped before its tag. */
+  /** A write's rows inserted, updated or deleted (or selected, for a SELECT), from its command tag; only on a write, null when it sent no tag. */
   rows_affected?: number | null;
   /**
    * The verb of the command tag (`SELECT`, `SHOW`, `EXPLAIN`, `SET`, …). Null when the server sent
    * no tag: it sends one only once a statement ran to its end, so not when the row limit stopped
-   * it first, and not for an empty statement (a comment alone).
+   * a read first, and not for an empty statement (a comment alone). A write always runs to its end.
    */
   command: string | null;
 }
@@ -117,6 +124,20 @@ export const DEFAULT_STATEMENT_TIMEOUT_MS = 10_000;
 export const DEFAULT_CONNECT_TIMEOUT_MS = 3000;
 /** 512 KiB of JSON rows: an answer is kept on the link action as one sealed result (seal.ts SEALED_MAX_BYTES). */
 export const DEFAULT_RESULT_MAX_BYTES = 524_288;
+/**
+ * 4 MiB: the most bytes one message of the database (a row, in practice) may take as it arrives.
+ * The driver holds a message whole until its last byte, then turns it into text, so a cap checked
+ * on the parsed row (resultMaxBytes) comes after the memory is spent. Eight times resultMaxBytes,
+ * because a cell is cut to CELL_MAX characters: a row of long cells takes far more on the wire
+ * than in the answer, and a `bytea` arrives as hex (two characters a byte), so a 2 MiB `bytea`
+ * per row still passes. Held to a few times this per request: the driver's buffer and the row's text.
+ */
+export const DEFAULT_ROW_MAX_BYTES = 4_194_304;
+/**
+ * Requests that hold a connection at once, each held to a few times rowMaxBytes and its answer,
+ * so 8 keeps the worker within tens of MiB for them and opens at most 8 connections to databases.
+ */
+export const DEFAULT_MAX_CONCURRENT = 8;
 export const DESCRIBE_MAX_TABLES = 200;
 export const DESCRIBE_MAX_COLUMNS = 3000;
 
@@ -127,12 +148,17 @@ interface Options {
   connectTimeoutMs?: number;
   /** The most bytes of JSON the rows of one answer take. */
   resultMaxBytes?: number;
-  /** Rows per fetch from the statement's portal; the answer's size is checked between fetches. */
+  /** The most bytes one message of the database may take as it arrives (DEFAULT_ROW_MAX_BYTES); past it the request ends as RESULT_TOO_LARGE. */
+  rowMaxBytes?: number;
+  /** Requests that hold a connection at once (DEFAULT_MAX_CONCURRENT); the others wait their turn, each for at most `deadlineMs`. */
+  maxConcurrent?: number;
+  /** Rows per fetch from the statement's portal, until the answer is full. */
   fetchRows?: number;
   /**
    * How long a whole request may take before its connection is dropped: the worker's own clock,
    * for a database that stops answering (`statement_timeout` is the server's). By default the
-   * connect budget, two statements' worth and five seconds.
+   * connect budget, two statements' worth and five seconds. It starts once the request has its
+   * turn; waiting for one is bounded by the same amount.
    */
   deadlineMs?: number;
   maxTables?: number;
@@ -149,6 +175,13 @@ interface Options {
 
 /** Every value as the text PostgreSQL sent: cells.ts decides what it becomes. */
 const RAW_TEXT = { getTypeParser: () => (value: string) => value } as unknown as pg.CustomTypesConfig;
+
+/** The handlers the driver calls on the cursor, one message at a time, that query() replaces. */
+interface CursorHandlers {
+  handleRowDescription(message: { fields: pg.FieldDef[] }): void;
+  handleDataRow(message: { fields: Array<string | null> }): void;
+  handleCopyData(): void;
+}
 
 /** `query_canceled`: what `statement_timeout` raises (and a cancel request from an administrator). */
 const QUERY_CANCELED = "57014";
@@ -254,6 +287,8 @@ export function createPostgres({
   statementTimeoutMs = DEFAULT_STATEMENT_TIMEOUT_MS,
   connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
   resultMaxBytes = DEFAULT_RESULT_MAX_BYTES,
+  rowMaxBytes = DEFAULT_ROW_MAX_BYTES,
+  maxConcurrent = DEFAULT_MAX_CONCURRENT,
   fetchRows = 100,
   deadlineMs = connectTimeoutMs + 2 * statementTimeoutMs + 5000,
   maxTables = DESCRIBE_MAX_TABLES,
@@ -266,11 +301,47 @@ export function createPostgres({
   positiveInteger(statementTimeoutMs, "statementTimeoutMs");
   positiveInteger(connectTimeoutMs, "connectTimeoutMs");
   positiveInteger(resultMaxBytes, "resultMaxBytes");
+  positiveInteger(rowMaxBytes, "rowMaxBytes");
+  positiveInteger(maxConcurrent, "maxConcurrent");
   positiveInteger(fetchRows, "fetchRows");
   positiveInteger(deadlineMs, "deadlineMs");
   // standard_conforming_strings: classify.ts reads `'a\'` as a whole string; with it off, the server would not.
   const opening = (mode: TransactionMode) =>
     `BEGIN TRANSACTION ${mode === "write" ? "READ WRITE" : "READ ONLY"}; SET LOCAL statement_timeout = ${statementTimeoutMs}; SET LOCAL bytea_output = 'hex'; SET LOCAL standard_conforming_strings = on`;
+
+  // The turns on the database: `free` requests may still start; the others wait in order of arrival.
+  let free = maxConcurrent;
+  const waiting: Array<() => void> = [];
+  const leave = () => {
+    const next = waiting.shift();
+    if (next) next();
+    else free++;
+  };
+  /** Waits for a turn, at most `deadlineMs` (WORKER_BUSY after that); resolves once the request has one, and must `leave` it then. */
+  const turn = (): Promise<void> => {
+    if (free > 0) {
+      free--;
+      return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+      const granted = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        waiting.splice(waiting.indexOf(granted), 1);
+        reject(new QueryError(`the worker is running the most requests it runs at once (${maxConcurrent}) and none ended within ${deadlineMs} ms: nothing ran, try again`, 429, "WORKER_BUSY"));
+      }, deadlineMs);
+      waiting.push(granted);
+    });
+  };
+
+  const tooLarge = (mode: TransactionMode) =>
+    new QueryError(
+      `a row of the answer takes more than ${rowMaxBytes} bytes as the database sends it${mode === "write" ? ": the statement was stopped and rolled back, nothing was applied" : ": select fewer or shorter columns"}`,
+      413,
+      "RESULT_TOO_LARGE",
+    );
 
   /**
    * Runs `work` on a connection of its own, inside a transaction of `mode`; a write commits when
@@ -279,6 +350,10 @@ export function createPostgres({
    * dropped connection leaves.
    */
   async function inTransaction<T>(connection: DatabaseConnection, mode: TransactionMode, work: (client: pg.Client, abandon: (error: QueryError) => void) => Promise<T>): Promise<T> {
+    await turn();
+    let abandon!: (error: QueryError) => void;
+    // Bytes received since the driver last read a whole message: a row, a command tag, a notice.
+    let received = 0;
     const client = new pg.Client({
       host: connection.host,
       port: connection.port,
@@ -288,10 +363,22 @@ export function createPostgres({
       ssl: connection.ssl,
       connectionTimeoutMillis: connectTimeoutMs,
       application_name: "np-sql-browser",
+      // The driver's own default (a plain socket), with its bytes counted as they arrive. With TLS
+      // the driver wraps this socket, and the count is of the encrypted bytes, a few more.
+      stream: () => {
+        const socket = new net.Socket();
+        socket.on("data", (chunk: Buffer) => {
+          received += chunk.length;
+          if (received > rowMaxBytes) abandon(tooLarge(mode));
+        });
+        return socket;
+      },
+    });
+    client.connection.on("message", () => {
+      received = 0;
     });
     // A socket that dies fails the statement in flight with the same error; without a listener the event would end the process.
     client.on("error", () => {});
-    let abandon!: (error: QueryError) => void;
     let dropped = false;
     const abandoned = new Promise<never>((_, reject) => {
       abandon = (error) => {
@@ -325,7 +412,8 @@ export function createPostgres({
         return result;
       } catch (error) {
         const failure = statementError(error, statementTimeoutMs, now() - began);
-        if (failure.code === "DATABASE_UNREACHABLE" && !(error instanceof QueryError)) warn(`[sql-browser] the connection to ${connection.host}:${connection.port}/${connection.database} was lost: ${messageOf(error)}`);
+        // A connection the worker dropped itself (abandon) was not lost: the request already ended with its own error.
+        if (failure.code === "DATABASE_UNREACHABLE" && !(error instanceof QueryError) && !dropped) warn(`[sql-browser] the connection to ${connection.host}:${connection.port}/${connection.database} was lost: ${messageOf(error)}`);
         throw failure;
       } finally {
         // Nothing uncommitted is kept: a rollback that cannot be sent is a connection already gone, and closing it ends the transaction.
@@ -334,8 +422,11 @@ export function createPostgres({
       }
     };
     const deadline = setTimeout(() => abandon(new QueryError(`the database did not answer within ${deadlineMs} ms`, 424, "DATABASE_UNREACHABLE")), deadlineMs);
+    const running = request();
+    // The turn is given back once the connection is closed, not when an abandoned request stops waiting for it.
+    running.then(leave, leave);
     try {
-      return await Promise.race([request(), abandoned]);
+      return await Promise.race([running, abandoned]);
     } finally {
       clearTimeout(deadline);
     }
@@ -354,53 +445,84 @@ export function createPostgres({
         const started = now();
         // Parse, Bind, Describe, then Execute with a row count: the server keeps the rest.
         const cursor = client.query(new Cursor<Array<string | null>>(sql, [], { rowMode: "array", types: RAW_TEXT }));
+        const handlers = cursor as unknown as CursorHandlers;
         // COPY … TO STDOUT answers outside the row protocol, past any row count, and the cursor has no place for it: refused at its first data.
-        (cursor as unknown as { handleCopyData: () => void }).handleCopyData = () => abandon(new QueryError("COPY … TO STDOUT is not supported: SELECT the rows instead", 400, "QUERY_FAILED"));
-        const fetch = (count: number) =>
-          new Promise<{ fetched: Array<Array<string | null>>; result: pg.QueryResult }>((resolve, reject) => cursor.read(count, (error, fetched, result) => (error ? reject(error) : resolve({ fetched, result }))));
+        handlers.handleCopyData = () => abandon(new QueryError("COPY … TO STDOUT is not supported: SELECT the rows instead", 400, "QUERY_FAILED"));
 
         const rows: Cell[][] = [];
         const cutCells: QueryResult["cut_cells"] = [];
         let fields: pg.FieldDef[] = [];
-        let command: string | null = null;
-        let rowsAffected: number | null = null;
         let truncated = false;
-        let pulled = 0;
         let bytes = 0;
-        for (;;) {
-          // Never more than `limit + 1` rows leave the server: the extra one only says there were more.
-          const asked = Math.min(fetchRows, limit + 1 - pulled);
-          const { fetched, result } = await fetch(asked);
-          fields = result.fields;
-          pulled += fetched.length;
-          for (const raw of fetched) {
-            if (rows.length === limit) {
-              truncated = true;
-              break;
-            }
-            const read = raw.map((value, index) => readCell(fields[index]!.dataTypeID, value));
-            const row = read.map(({ cell }) => cell);
-            const size = Buffer.byteLength(JSON.stringify(row)) + 1;
-            if (bytes + size > resultMaxBytes) {
-              truncated = true;
-              break;
-            }
-            // A cut cell holds CELL_MAX characters, so the size cap bounds how many there can be: the list needs no cap of its own.
-            read.forEach(({ length }, column) => {
-              if (length !== undefined) cutCells.push([rows.length, column, length]);
-            });
-            rows.push(row);
-            bytes += size;
+        /** Rows the fetch in flight brought, kept or not. */
+        let arrived = 0;
+        /** What reading a row threw: raised from the fetch, never from the driver's socket handler. */
+        let failed: { error: unknown } | undefined;
+        const keep = (raw: Array<string | null>) => {
+          if (rows.length === limit) {
+            truncated = true;
+            return;
           }
+          const read = raw.map((value, index) => readCell(fields[index]!.dataTypeID, value));
+          const row = read.map(({ cell }) => cell);
+          const size = Buffer.byteLength(JSON.stringify(row)) + 1;
+          if (bytes + size > resultMaxBytes) {
+            truncated = true;
+            return;
+          }
+          // A cut cell holds CELL_MAX characters, so the size cap bounds how many there can be: the list needs no cap of its own.
+          read.forEach(({ length }, column) => {
+            if (length !== undefined) cutCells.push([rows.length, column, length]);
+          });
+          rows.push(row);
+          bytes += size;
+        };
+        const describeRows = handlers.handleRowDescription.bind(cursor);
+        handlers.handleRowDescription = (message) => {
+          fields = message.fields;
+          describeRows(message);
+        };
+        // Each row is read into the answer as it arrives, or dropped once the answer is full: the
+        // cursor would otherwise keep every row of a fetch whole until the fetch ends.
+        handlers.handleDataRow = ({ fields: raw }) => {
+          arrived++;
+          if (truncated || failed) return;
+          try {
+            keep(raw);
+          } catch (error) {
+            failed = { error };
+          }
+        };
+        /** One Execute of `count` rows (0: every row left) and its end: the portal suspended, or the statement's command tag. */
+        const fetch = async (count: number): Promise<pg.QueryResult> => {
+          arrived = 0;
+          const result = await new Promise<pg.QueryResult>((resolve, reject) => cursor.read(count, (error, _rows, result) => (error ? reject(error) : resolve(result))));
+          if (failed) throw failed.error;
+          return result;
+        };
+
+        let ended: pg.QueryResult | undefined;
+        /** Rows of the fetches before the last one. */
+        let pulled = 0;
+        for (;;) {
+          // A read never takes more than `limit + 1` rows from the server: the extra one only says there were more.
+          const asked = Math.min(fetchRows, limit + 1 - pulled);
+          const result = await fetch(asked);
           // Fewer rows than asked for: the statement ran to its end, and only then is there a command tag.
-          if (fetched.length < asked) {
-            command = result.command;
-            rowsAffected = typeof result.rowCount === "number" ? result.rowCount : null;
+          if (arrived < asked) {
+            ended = result;
             break;
           }
-          if (truncated || pulled > limit) break;
+          pulled += arrived;
+          if (truncated) break;
         }
-        // A statement stopped half way holds the connection until its portal is closed. (One that failed does not: the driver has already resynchronized.)
+        // A write runs to its end before COMMIT: the rows past the answer are read and dropped, so
+        // the statement does all it was asked to (one row at a time, under the same caps and clock).
+        if (!ended && mode === "write") ended = await fetch(0);
+        const command = ended ? ended.command : null;
+        // The tag counts only the rows of the Execute it ends (`SELECT 149` after 51 rows were fetched): the earlier ones are added.
+        const rowsAffected = ended && typeof ended.rowCount === "number" ? pulled + ended.rowCount : null;
+        // A read stopped half way holds the connection until its portal is closed. (One that failed does not: the driver has already resynchronized.)
         await cursor.close();
         const elapsed = now() - started;
         const unnamed = [...new Set(fields.map((field) => field.dataTypeID))].filter((typeId) => builtinTypeName(typeId) === undefined);

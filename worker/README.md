@@ -113,6 +113,11 @@ transaction; what parallel writes give up is an order between them, which an app
 [`postgres-db/specs/links/database-user/actions/`](../postgres-db/specs/links/database-user/actions); every parameter schema refuses fields it does not
 declare.
 
+In the worker, at most `SQL_BROWSER_MAX_CONCURRENT_REQUESTS` (8) of them hold a connection at once, whatever the link:
+the others wait their turn, in order of arrival, for as long as one request may take (the deadline: the connect
+timeout, two statement timeouts and 5 s, 28 s by default). One that gets no turn by then fails with `WORKER_BUSY`
+without touching the database. A request's own deadline starts once it has its turn.
+
 ### `describe-database` — `{ reply_key }`
 
 Sealed `data`:
@@ -164,6 +169,12 @@ Sealed `data`:
 - **Size cap**: the rows take at most 512 KiB of JSON (`src/postgres.ts`); then the whole sealed plaintext must fit
   512 KiB (`SEALED_MAX_BYTES`): rows are dropped from the end, with `truncated: true`, until it does
   (`readAction.ts` `fitRows`). An answer whose columns alone do not fit is `RESULT_TOO_LARGE`.
+- **Row size on the wire**: one row may take at most `SQL_BROWSER_ROW_MAX_BYTES` (4 MiB) as the database sends it.
+  The driver holds a row whole until its last byte arrives, so the size cap above, checked on the parsed row, comes
+  too late for one very large row; the bytes are counted on the socket instead, reset at every message the driver
+  reads, and past the cap the connection is dropped with `RESULT_TOO_LARGE`. Rows are read into the answer one at a
+  time, so many long rows pass (cut to 2000 characters each); 4 MiB lets through a 2 MiB `bytea` (sent as hex) or
+  4 MB of text per row.
 - `command`: the verb of the command tag; `null` when the server sent none (the row limit stopped the statement first,
   or the statement was a comment alone).
 
@@ -175,6 +186,15 @@ claimed with a token that is read back after 1 s (two deliveries do not both com
 statement did: `{ command, rows_affected, row_count, truncated, elapsed_ms }` or `{ error: { code, message } }` with a
 message the worker wrote (the SQLSTATE class and position; never the database's words). No rows are kept. Like the
 reads, it runs at most once: an action that already has results is left alone (`ACTION_ALREADY_RUN`).
+
+A write runs to its end before `COMMIT`. A read stops at `limit + 1` rows: the server never produces the rest, so
+whatever those rows would call never runs. Stopped that way, `SELECT archive(id) FROM orders` would archive 51 orders
+of 200. So once its 50 rows are read, a write reads every row left and drops it, and `command` and `rows_affected`
+come from the statement's own end (`truncated: true` says rows were dropped). That reading is bounded
+by the same statement timeout, deadline and row size on the wire; a statement stopped by any of them, or failing on a
+later row, is rolled back whole, and its error says nothing was applied. A rollback does not undo what the statement
+did outside its transaction, such as advancing a sequence (`nextval`) or writing to another database through an
+extension.
 
 ## The read actions, step by step (`src/readAction.ts`)
 
@@ -224,7 +244,8 @@ reads, it runs at most once: an action that already has results is left alone (`
 | `DATABASE_UNREACHABLE` | `results.error.code` | the connection could not be opened or was lost |
 | `ROLE_NOT_SUPPORTED` | `results.error.code` | the link's database role is a superuser (a link with admin access): see [Read-only](#read-only-what-enforces-it-and-what-it-does-not-cover) |
 | `ROLE_CHECK_FAILED` | `results.error.code` | the link's database role could not be checked, so nothing ran |
-| `RESULT_TOO_LARGE` | `results.error.code` | the sealed plaintext would pass 512 KiB |
+| `RESULT_TOO_LARGE` | `results.error.code` | the sealed plaintext would pass 512 KiB, or one row passed `SQL_BROWSER_ROW_MAX_BYTES` (4 MiB) as the database sent it (for `run-statement`, the statement was rolled back) |
+| `WORKER_BUSY` | `results.error.code` | the worker was already running `SQL_BROWSER_MAX_CONCURRENT_REQUESTS` requests and none ended within the deadline; nothing ran |
 | `REPORT_FAILED` | `results.error.code` | service-api refused the final report, or the action could not be read back before it |
 | `WORKER`, `PLATFORM`, connection resolver codes | `results.error.code` | anything else after the claim |
 
@@ -291,7 +312,8 @@ turned off, so that only the transaction stands in the way):
 - **The transaction cannot be reopened for writing from inside a statement**.
 - **Nothing carries over to the next request**: session settings, advisory locks and prepared statements die with the connection.
 - **Bounded time and size**: `statement_timeout` (10 s by default), `limit + 1` rows, 512 KiB, 2000 characters per
-  cell. `COPY … TO STDOUT` is refused. A database that stops answering is dropped at the worker's own deadline.
+  cell, 4 MiB per row on the wire. `COPY … TO STDOUT` is refused. A database that stops answering is dropped at the
+  worker's own deadline.
 
 What it does **not** protect against — **the real boundary is the database role the link connects as**: anything the
 role may `SELECT` is readable; functions with side effects outside the database (`pg_terminate_backend`,
@@ -328,6 +350,8 @@ The routes call `resolveConnection(link) → { host, port, database, user, passw
 | `SQL_BROWSER_DEV_DATABASE_URL` | development resolver: the one database every link opens |
 | `SQL_BROWSER_STATEMENT_TIMEOUT_MS` | `statement_timeout` of each request, default 10000 (read only with a resolver) |
 | `SQL_BROWSER_CONNECT_TIMEOUT_MS` | how long opening the connection may take, default 3000 (read only with a resolver) |
+| `SQL_BROWSER_ROW_MAX_BYTES` | the most bytes one row may take as the database sends it, default 4194304 (read only with a resolver) |
+| `SQL_BROWSER_MAX_CONCURRENT_REQUESTS` | requests that hold a connection at once, default 8; the rest wait their turn up to the deadline (read only with a resolver) |
 
 On the query explorer's pin, the agent's key reads the action and PATCHes it (service-api asks `service:action:write` for a PATCH), reads the link
 (and its secrets, for `postgres-db`), the link specification's action specifications, and `/authz`.
@@ -406,7 +430,8 @@ with `?plugin=<the plugin's origin>&service=postgres-db&api=http://127.0.0.1:554
 - **`command` is `null` when the row limit stopped the statement**: PostgreSQL sends the tag only at the end.
 - **Type names are `typname`** (`int4`, `_text`, `varchar`), in both reads.
 - **`sql` length** is counted in UTF-16 units by the worker and in code points by a JSON Schema validator.
-- **No pool, no concurrency limit** in the worker: one connection per request.
+- **No pool** in the worker: one connection per request, at most `SQL_BROWSER_MAX_CONCURRENT_REQUESTS` at once, for
+  every link together; a slow database can hold turns that requests on other links wait for.
 - **The bash route acts on the envelope as delivered.** Give `agent:run_command` on this agent only to whoever manages
   every service and link it handles, as with worker-bridge.
 - **Only the in-cluster `postgres-db` service has a resolver**; the RDS and Aurora services need their own resolver and

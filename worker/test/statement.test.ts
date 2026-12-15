@@ -308,6 +308,16 @@ describe("run-statement", () => {
       [new QueryError('function raised "customer 42 is ana@example.com"', 400, "QUERY_FAILED", undefined, "P0001"), "QUERY_FAILED", "the database refused the statement: an error raised by a function (SQLSTATE P0001)"],
       [new QueryError("the query explorer does not run with a superuser role: use a link without admin access", 422, "ROLE_NOT_SUPPORTED"), "ROLE_NOT_SUPPORTED", "the query explorer does not run with a superuser role: use a link without admin access"],
       [new QueryError("the link's database role could not be checked: permission denied", 424, "ROLE_CHECK_FAILED"), "ROLE_CHECK_FAILED", "the link's database role could not be checked"],
+      [
+        new QueryError("a row of the answer takes more than 4194304 bytes as the database sends it: the statement was stopped and rolled back, nothing was applied", 413, "RESULT_TOO_LARGE"),
+        "RESULT_TOO_LARGE",
+        "a row of the answer takes more than 4194304 bytes as the database sends it: the statement was stopped and rolled back, nothing was applied",
+      ],
+      [
+        new QueryError("the worker is running the most requests it runs at once (8) and none ended within 28000 ms: nothing ran, try again", 429, "WORKER_BUSY"),
+        "WORKER_BUSY",
+        "the worker is running the most requests it runs at once (8) and none ended within 28000 ms: nothing ran, try again",
+      ],
       [new Error("socket hang up at 10.0.0.7"), "WORKER", "the worker failed while running the statement"],
     ])("keeps a message the worker wrote for %s", async (fail, code, text) => {
       const { handler, payload, reports } = setup({ parameters: { sql: "delete from t", kind: "destructive" } }, { fail });

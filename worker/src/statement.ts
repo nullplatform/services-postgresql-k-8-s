@@ -29,7 +29,7 @@ import { CommandError, SQL_MAX } from "./protocol";
 export const STATEMENT_ACTION = "run-statement";
 export const STATEMENT_KINDS = ["write", "destructive"] as const;
 export type StatementKind = (typeof STATEMENT_KINDS)[number];
-/** Rows of a statement's answer (`RETURNING`) the worker reads to count them; none is kept. */
+/** Rows of a statement's answer (`RETURNING`) the worker reads whole; the rest are read and dropped, so the statement runs to its end. None is kept on the action. */
 export const STATEMENT_RESULT_ROWS = 50;
 /**
  * What the user who created the action must hold at the link's NRN. A statement commits on the
@@ -201,6 +201,10 @@ function failure(error: unknown): { code: string; message: string } {
         return { code: error.code, message: "the query explorer does not run with a superuser role: use a link without admin access" };
       case "ROLE_CHECK_FAILED":
         return { code: error.code, message: "the link's database role could not be checked" };
+      // The worker's own words (postgres.ts), with nothing of the database in them.
+      case "RESULT_TOO_LARGE":
+      case "WORKER_BUSY":
+        return { code: error.code, message: error.message };
       default:
         return { code: error.code, message: "the statement failed" };
     }
