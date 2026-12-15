@@ -5,29 +5,33 @@ dashboard's query explorer run SQL against the PostgreSQL database behind a serv
 action** of that link (a custom action of the link specification, `database-user` of `postgres-db`): the plugin creates
 it, service-api notifies the agent, the agent hands it to this worker, and the worker reports on the action itself. No
 catalog specification, entity or execution is involved. It follows the S3 browser worker of nullplatform/services-s-3
-(`worker/`): the same link action flow and the same sealed results.
+(`worker/`): the same link action flow and the same sealed results. The two reads are ephemeral link actions: executed
+once by the plugin and answered in that call, never reported on the action (see
+[below](#the-reads-are-ephemeral-srcephemeralts)).
 
-It answers two routes and nothing else:
+It answers three routes and nothing else:
 
 | Route ([`src/plugin.ts`](src/plugin.ts)) | Takes | Does |
 |---|---|---|
-| `read-action` ([`src/readAction.ts`](src/readAction.ts)) | a link action whose `specification.slug` is `describe-database` or `run-query`, with an `id` and a `link.id` | reads the database READ ONLY and stores the answer on the action, **sealed** to the requester |
+| `ephemeral-read` ([`src/ephemeral.ts`](src/ephemeral.ts)) | every `action: "service:action:execute"` delivery: an ephemeral `describe-database` or `run-query` | reads the database READ ONLY and answers on stdout, **sealed** to the action's reply key; writes nothing |
+| `read-action` ([`src/readAction.ts`](src/readAction.ts)) | a link action whose `specification.slug` is `describe-database` or `run-query`, with an `id` and a `link.id` | reads the database READ ONLY and stores the answer on the action, **sealed** to the requester; leaves an ephemeral one alone |
 | `run-statement` ([`src/statement.ts`](src/statement.ts)) | a link action whose `specification.slug` is `run-statement` | runs one write, committed, and stores what it did (never rows) |
 
-Any other payload is refused by the SDK (`UNKNOWN_ACTION`). What reaches the agent (the route's stdout) is a summary:
-`{ action_id, status: success | failed | ignored, code?, message }`, never the statement, the rows or the database's words.
+Any other payload is refused by the SDK (`UNKNOWN_ACTION`). What the two durable routes hand the agent (their stdout) is
+a summary: `{ action_id, status: success | failed | ignored, code?, message }`, never the statement, the rows or the
+database's words. The ephemeral route's stdout is its sealed answer (see [below](#the-reads-are-ephemeral-srcephemeralts)).
 
 ```
 src/index.ts       environment → resolver → createWorker → main (describe, exec or gRPC serve)
-src/plugin.ts      definePlugin: the two routes
+src/plugin.ts      definePlugin: the three routes
+src/ephemeral.ts   the reads as ephemeral actions: verified against service-api, answered on stdout, sealed
+src/digest.ts      the parameters digest an execute delivery carries
 src/readAction.ts  describe-database and run-query: verify, claim, authz, run, seal, report
 src/statement.ts   run-statement: verify, claim (with settle), authz, run, report
 src/seal.ts        sealed results v1 (X25519 + HKDF-SHA256 + AES-256-GCM)
 src/protocol.ts    the read actions' parameters and limits, CommandError
 src/classify.ts    what a statement does (read, write, destructive), for both routes
-src/ephemeral.ts   the reads as ephemeral executions: verified against service-api, answered on stdout, sealed
-src/digest.ts      the parameters digest service-api records on an execution
-src/platform.ts    nullplatform: the link action (GET, PATCH), its executions (GET), the link, its action specifications, authz
+src/platform.ts    nullplatform: the link action (GET, PATCH), the link, its action specifications, authz
 src/connection.ts  THE SEAM: resolveConnection(link) → { host, port, database, user, password, ssl }
 src/postgres.ts    PostgreSQL: the read-only transaction, the row and size caps, the errors
 src/cells.ts       what a value becomes in JSON, and type names
@@ -52,42 +56,45 @@ envelope's own `parameters` are ignored. An approval configured on `service:acti
 
 ## The reads are ephemeral (`src/ephemeral.ts`)
 
-`describe-database` and `run-query` declare `"execution": { "mode": "ephemeral", "timeout_ms": 20000 }`, and their
-parameters no longer carry `reply_key`. Creating one is asking for the permission: service-api notifies nobody, on
-create or on approval. The plugin runs it, as many times as the permission holds, and the answer never touches the
-platform:
+`describe-database` and `run-query` declare `"annotations": { "execution": "ephemeral", "timeout_ms": 20000 }`. Their
+parameters are the same, `reply_key` included, and their results schema is empty: an ephemeral action is executed once
+and its answer is never stored. service-api notifies nobody when one reaches `pending` (at once, or after its approval);
+the plugin executes it, and the answer comes back in that call:
 
 ```
-plugin ── POST /link/{id}/action { specification_id, parameters: { sql, limit } } ──▶ service-api: pending (granted) | pending_create (approval)
-plugin ── POST /link/{id}/action/{actionId}/execute { reply_key } ──▶ service-api: creator? permission? ── records a running execution
-service-api ── POST /notification source service_ephemeral, sync, responder_only, never stored ──▶ agent ──▶ this worker
-worker ── GET the execution, the action, the link and its action specifications; GET /authz ──▶ service-api
+plugin ── POST /link/{id}/action { specification_id, parameters: { …, reply_key } } ──▶ service-api: pending | pending_create (approval)
+plugin ── POST /link/{id}/action/{actionId}/execute ──▶ service-api: the creator? pending → in_progress (one caller wins)
+service-api ── notification (source service), sync, one responder, response not stored ──▶ agent ──▶ this worker
+worker ── GET the action, the link and its action specifications; GET /authz ──▶ service-api
 worker ── resolveConnection(link) ──▶ PostgreSQL (READ ONLY, as below)
-worker ── stdout { ok: true, sealed } | { ok: false, code, sealed? } ──▶ agent ──▶ notifications-api ──▶ service-api ──▶ plugin (same call)
+worker ── stdout { ok: true, sealed } | { ok: false, code, sealed? } ──▶ agent ──▶ service-api: success | failed, no results ──▶ plugin
 ```
 
-Per delivery, failing closed, every refusal an answer (`ok: false`):
+The delivery carries identifiers only (`id`, `link.id`, `specification.slug`, `created_by`, `requested_by`,
+`parameters_digest`, the specification ids and slugs), never the parameters. Per delivery, failing closed:
 
-1. Every `action: "service:action:execute"` is the `ephemeral-read` route's, whatever its slug: none reaches the
-   durable routes. An execution id is taken in this process before the first await (`ALREADY_TAKEN`).
-2. `GET /link/{id}/action/{id}/execution/{executionId}`: `running` (`EXECUTION_NOT_RUNNING`), of this action, run by
-   the user the delivery names (`EXECUTION_MISMATCH`), and its `parameters_digest` is the sha256 of the delivered
-   parameters' canonical JSON ([`src/digest.ts`](src/digest.ts), `safe-stable-stringify` as service-api;
-   `PARAMETERS_MISMATCH`). The statement comes from the delivery because service-api hides an ephemeral action's
-   parameters from everyone but its creator, its approvers and `service:action:read-secrets`; the digest binds it to
-   what the creator asked for.
-3. The action: this link's, `execution_mode: ephemeral` (`ACTION_NOT_EPHEMERAL`), created by the executor
-   (`NOT_ACTION_CREATOR`); its specification one of the link specification's reads (`NOT_A_READ_ACTION`); the link
-   active or updating (`LINK_NOT_READY`); the parameters valid without `reply_key`, the execution's reply key usable
-   (`BAD_REQUEST`).
-4. `/authz` (`service:link:read` for the executor), then the database exactly as a durable read (classified, READ
-   ONLY, the same caps), the answer sealed to the execution's reply key (seal v1, bound to the action id).
+1. Every `action: "service:action:execute"` is the `ephemeral-read` route's, whatever its slug: none reaches a durable
+   route. A delivery without a well-formed action id, link id, slug, `requested_by` or digest is `BAD_REQUEST`, with no
+   call. The action id is taken in this process before the first await (`ALREADY_TAKEN`).
+2. `GET /link/{id}/action/{id}`, never cached: the action is this link's and `in_progress`
+   (`ACTION_NOT_IN_PROGRESS`); its `created_by` is the delivery's `requested_by` (`NOT_ACTION_CREATOR`); the sha256 of
+   the canonical JSON of its parameters, as that `GET` returns them ([`src/digest.ts`](src/digest.ts),
+   `safe-stable-stringify` as service-api), is the delivery's `parameters_digest` (`PARAMETERS_MISMATCH`).
+3. Its specification is one of the link specification's reads, the slug the delivery names (`NOT_A_READ_ACTION`), and
+   ephemeral (`ACTION_NOT_EPHEMERAL`). Its `updated_at` (when it moved to `in_progress`) is no older than the
+   specification's `timeout_ms` (25 s when it names none) plus 5 s for clock skew, and no more than 5 s ahead
+   (`EXECUTION_EXPIRED`): an action left `in_progress` is never answered later. The link is active or updating
+   (`LINK_NOT_READY`); the parameters follow the read's rules and the reply key is usable (`BAD_REQUEST`).
+4. `/authz` (`service:link:read` for the creator), then the database exactly as a durable read (classified, READ ONLY,
+   the same caps). Its limits sit under the 20 s timeout: 3 s to connect, 10 s of `statement_timeout`.
+5. The answer is sealed (seal v1, bound to the action id) to the action's own `reply_key`, read in step 2. Nothing in
+   the delivery chooses the key: a delivery that names another one is answered sealed to the stored key all the same.
 
-`code` is the worker's own (`QUERY_FAILED`, `WRITE_STATEMENT`, …), always `^[A-Z][A-Z0-9_]{0,63}$`: service-api
-records it on the execution. The database's words, SQLSTATE and position are only in the sealed details; a refusal
-before the reply key is known to be usable carries the code alone. Nothing is PATCHed. `run-statement` stays durable,
-and a durable delivery of an ephemeral action is left alone (`ACTION_IS_EPHEMERAL`). The durable read route below
-still runs a read action created before the specifications were switched.
+`code` is the worker's own (`QUERY_FAILED`, `WRITE_STATEMENT`, …), always `^[A-Z][A-Z0-9_]{0,63}$`. A refusal in steps
+1–3 carries the code alone; from step 4 on, the details (the database's words, SQLSTATE, position) are only in `sealed`.
+The worker never PATCHes an ephemeral action and never writes its results. Both durable routes leave an action whose
+specification is ephemeral alone (`ACTION_IS_EPHEMERAL`, `ignored`, nothing written). A read whose specification is
+not ephemeral still runs through the durable route below.
 
 ## The actions
 
@@ -99,7 +106,7 @@ transaction; what parallel writes give up is an order between them, which an app
 [`postgres-db/specs/links/database-user/actions/`](../postgres-db/specs/links/database-user/actions); every parameter schema refuses fields it does not
 declare.
 
-### `describe-database` — `{}` (ephemeral: the reply key comes with each execution)
+### `describe-database` — `{ reply_key }`
 
 Sealed `data`:
 
@@ -116,7 +123,7 @@ Sealed `data`:
 - A schema with no table or view is not listed. Tables are listed whether or not the role may read them (see
   [Open decisions](#open-decisions)).
 
-### `run-query` — `{ sql, limit? }` (ephemeral: the reply key comes with each execution)
+### `run-query` — `{ sql, limit?, reply_key }`
 
 `sql`: required, not blank, at most 20000 characters, sent to the database exactly as written. `limit`: integer 1–1000,
 default 200. A statement that writes is refused before the database sees it, with the code the plugin offers
@@ -356,10 +363,10 @@ the user does not reach (403). Actions live in memory. Open the harness of front
    specification (`database-user` of `postgres-db`). The publish stack (`postgres-db/publish`) does not register
    link action specifications yet (tofu-modules' `service_package_publish` publishes only service actions): they are
    created with `POST /link_specification/{id}/action_specification`.
-3. **An agent channel** on sources `service` and `service_ephemeral` whose filter routes `specification.slug` in
-   `run-statement`, `run-query`, `describe-database` to the agent that runs this image; any other channel of those
-   links excludes them. `service_ephemeral` carries the reads' executions (notifications-api delivers them without
-   storing them, and requires the channel to opt in); it must be the only responder for the link's NRN.
+3. **An agent channel** on source `service` whose filter routes `specification.slug` in `run-statement`, `run-query`,
+   `describe-database` to the agent that runs this image; any other channel of those links excludes them. The reads'
+   `service:action:execute` deliveries come on the same source and are synchronous with one responder: this has to be
+   the only agent channel that matches them at the link's NRN.
 
 ## Open decisions
 
