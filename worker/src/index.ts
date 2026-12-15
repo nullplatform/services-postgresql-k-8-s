@@ -1,7 +1,8 @@
 /**
  * The SQL browser's worker. The controlplane agent spawns it and hands it commands over gRPC (or
  * execs it with one document); it answers the link actions of the query explorer (`run-query`,
- * `describe-database`, `run-statement`, the reads as ephemeral executions too) and nothing else (see plugin.ts). Nothing is exposed inbound.
+ * `describe-database`, `run-statement`; the reads also as ephemeral actions) and nothing else (see
+ * plugin.ts). Nothing is exposed inbound.
  */
 import { main } from "@nullplatform/plugin";
 import { ConnectionConfigError, configuredResolver } from "./connection";

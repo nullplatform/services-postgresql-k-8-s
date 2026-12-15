@@ -1,14 +1,16 @@
 /**
  * The query explorer's reads as link actions of the database's link: `describe-database` and
- * `run-query`. Their specifications are ephemeral (ephemeral.ts): the plugin creates one with its
- * parameters alone and runs it with a `reply_key` per execution. A durable one (created before the
- * specifications were switched) carries the `reply_key` among its parameters; service-api notifies
- * the agent, whose channel routes it here. The notification is
+ * `run-query`. The plugin creates one (`POST /link/{id}/action`) with its parameters and a
+ * `reply_key`; service-api notifies the agent, whose channel routes it here. The notification is
  * the action's context (`{ id, action: "service:action:create", specification: { id, slug }, link:
  * { id, ... }, parameters, ... }`), and only WHICH action it names (`id`, `link.id`) is taken from
  * it: the action, its specification and its parameters are read back from service-api
  * (readAction.ts). The parameters' rules are here, as the action specifications declare them
  * (postgres-db/specs/links/database-user/actions/*.json.tpl).
+ *
+ * A specification that declares `"annotations": { "execution": "ephemeral", "timeout_ms": … }` is run
+ * once through `POST /link/{id}/action/{id}/execute` and answered in that call (ephemeral.ts); its
+ * parameters, `reply_key` included, are the same.
  */
 /** The read actions of the link: one per operation of the explorer that reads. */
 export const READ_ACTIONS = ["describe-database", "run-query"] as const;
@@ -50,37 +52,15 @@ export interface ReadParameters {
 const isRecord = (x: unknown): x is Record<string, unknown> => Boolean(x) && typeof x === "object" && !Array.isArray(x);
 
 /**
- * The reads whose specifications declare `execution: { mode: "ephemeral" }` (ephemeral.ts): creating
- * one only asks for the permission, and each run is a synchronous execution whose sealed answer goes
- * back in the same call and is never stored. Their parameters carry no `reply_key`: it comes with
- * each execution. `run-statement` stays durable.
- */
-export const EPHEMERAL_READ_ACTIONS: readonly ReadActionSlug[] = READ_ACTIONS;
-
-/** The parameters of an ephemeral read: the action's fields without `reply_key`. */
-export function ephemeralReadParameters(slug: ReadActionSlug): string[] {
-  return READ_PARAMETERS[slug].filter((field) => field !== "reply_key");
-}
-
-/** An ephemeral execution's own inputs: the reply key it carries beside the action's parameters. */
-export interface ExecutionInputs {
-  replyKey: unknown;
-}
-
-/**
  * The parameters of a read action, checked field by field as its specification declares them. The
  * messages never quote a value: the statement is the caller's, and a refusal is kept on the action.
- * A durable action's come from the action as service-api returns it; an ephemeral execution's
- * (`execution` given) from the delivery, once their digest matched the execution service-api
- * recorded, with the reply key taken from the execution and never from the parameters.
  */
-export function parseReadParameters(slug: ReadActionSlug, raw: unknown, execution?: ExecutionInputs): ReadParameters {
+export function parseReadParameters(slug: ReadActionSlug, raw: unknown): ReadParameters {
   const parameters = raw === undefined || raw === null ? {} : raw;
   if (!isRecord(parameters)) throw new CommandError("the action's parameters must be an object", 400);
-  const fields = execution ? ephemeralReadParameters(slug) : READ_PARAMETERS[slug];
-  const extra = Object.keys(parameters).filter((field) => !fields.includes(field));
+  const extra = Object.keys(parameters).filter((field) => !READ_PARAMETERS[slug].includes(field));
   if (extra.length) throw new CommandError(`unexpected parameter(s): ${extra.join(", ")}`, 400);
-  const replyKey = execution ? execution.replyKey : parameters.reply_key;
+  const replyKey = parameters.reply_key;
   if (typeof replyKey !== "string" || !REPLY_KEY.test(replyKey)) throw new CommandError("reply_key is required (the 43-character base64url public key the result is sealed to)", 400);
   const parsed: ReadParameters = { replyKey };
   if (slug === "run-query") {
@@ -93,4 +73,22 @@ export function parseReadParameters(slug: ReadActionSlug, raw: unknown, executio
     parsed.limit = limit;
   }
   return parsed;
+}
+
+/** The annotation value of a specification whose actions run through the execute call (ephemeral.ts). */
+export const EPHEMERAL = "ephemeral";
+/** The most `timeout_ms` service-api accepts on an ephemeral specification, and the one used when it names none. */
+export const EPHEMERAL_TIMEOUT_MAX_MS = 25_000;
+
+const annotationsOf = (specification: { annotations?: unknown } | undefined) => (isRecord(specification?.annotations) ? specification.annotations : {});
+
+/** Whether an action specification declares `annotations.execution: "ephemeral"`. */
+export function isEphemeral(specification: { annotations?: unknown } | undefined): boolean {
+  return annotationsOf(specification).execution === EPHEMERAL;
+}
+
+/** How long service-api waits for an ephemeral action's answer: its `annotations.timeout_ms`, never more than the most it accepts. */
+export function ephemeralTimeoutMs(specification: { annotations?: unknown } | undefined): number {
+  const value = annotationsOf(specification).timeout_ms;
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? Math.min(value, EPHEMERAL_TIMEOUT_MAX_MS) : EPHEMERAL_TIMEOUT_MAX_MS;
 }

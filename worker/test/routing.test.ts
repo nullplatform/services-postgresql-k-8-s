@@ -56,7 +56,8 @@ describe("routing", () => {
   test("every service:action:execute goes to the ephemeral route, whatever its slug: its answer is stdout; no durable route runs", async () => {
     const { answer, reads, statements, executions } = setup();
     for (const slug of ["describe-database", "run-query", "run-statement", "anything"]) {
-      const { success, output } = await answer(linkAction(slug, { action: "service:action:execute", execution: { id: "exe-1", executed_by: "u-1", reply_key: "k", timeout_ms: 20000 } }));
+      // The execute delivery carries identifiers only: no parameters, no status.
+      const { success, output } = await answer(linkAction(slug, { action: "service:action:execute", status: undefined, parameters: undefined, created_by: "u-1", requested_by: "u-1", parameters_digest: "0".repeat(64) }));
       expect(success).toBe(true);
       expect(output).toEqual({ success: true, data: { stdout: JSON.stringify({ ok: true, sealed: { v: 1, epk: "e", iv: "i", ct: "c" } }) } });
     }

@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import Ajv from "ajv";
-import { CommandError, DEFAULT_LIMIT, EPHEMERAL_READ_ACTIONS, LIMIT_MAX, READ_ACTIONS, SQL_MAX, ephemeralReadParameters, parseReadParameters } from "../src/protocol";
+import { DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_STATEMENT_TIMEOUT_MS } from "../src/postgres";
+import { CommandError, DEFAULT_LIMIT, EPHEMERAL_TIMEOUT_MAX_MS, LIMIT_MAX, READ_ACTIONS, READ_PARAMETERS, SQL_MAX, ephemeralTimeoutMs, isEphemeral, parseReadParameters } from "../src/protocol";
 
 const REPLY_KEY = "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM";
 
@@ -70,43 +71,52 @@ describe("the action specifications the service publishes", () => {
     expect(read("run-statement")).toMatchObject({ slug: "run-statement", type: "custom", retryable: false, parallelize: true });
   });
 
-  test("each read is an ephemeral custom action that runs in parallel and is never retried, declaring exactly the worker's parameters (no reply key)", () => {
+  test("each read is an ephemeral custom action that runs in parallel and is never retried, declaring exactly the worker's parameters", () => {
     for (const slug of READ_ACTIONS) {
       const spec = read(slug);
       expect(spec).toMatchObject({ slug, type: "custom", retryable: false, parallelize: true });
       expect(spec.parameters.schema.additionalProperties).toBe(false);
-      // The reply key comes with each execution, never in the parameters.
-      expect(Object.keys(spec.parameters.schema.properties).sort()).toEqual([...ephemeralReadParameters(slug)].sort());
-      expect(spec.parameters.schema.required).not.toContain("reply_key");
-      expect(spec.parameters.schema.uiSchema.elements.map((element: { scope: string }) => element.scope)).toEqual(ephemeralReadParameters(slug).map((field) => `#/properties/${field}`));
-      // service-api's limits for ephemeral: 1000..30000 ms, room for the 10 s statement timeout and the hops; nothing stored.
-      expect(spec.execution).toEqual({ mode: "ephemeral", timeout_ms: 20000 });
+      expect(Object.keys(spec.parameters.schema.properties).sort()).toEqual([...READ_PARAMETERS[slug]].sort());
+      expect(spec.parameters.schema.required).toContain("reply_key");
+      expect(spec.parameters.schema.uiSchema.elements.map((element: { scope: string }) => element.scope)).toEqual(READ_PARAMETERS[slug].map((field) => `#/properties/${field}`));
+      // Answered in the execute call and never stored: nothing to declare.
       expect(spec.results).toEqual({ schema: {}, values: {} });
+      expect(spec.annotations).toEqual({ execution: "ephemeral", timeout_ms: 20000 });
+      expect(spec.execution).toBeUndefined();
+      expect(isEphemeral(spec)).toBe(true);
     }
-    expect(EPHEMERAL_READ_ACTIONS).toEqual(READ_ACTIONS);
     // Writes stay durable: their outcome is kept on the action.
-    expect(read("run-statement").execution).toBeUndefined();
-    expect(read("run-statement")).toMatchObject({ slug: "run-statement", type: "custom", retryable: false });
+    expect(read("run-statement")).toMatchObject({ slug: "run-statement", type: "custom", retryable: false, annotations: {} });
+    expect(isEphemeral(read("run-statement"))).toBe(false);
   });
 
-  test("the run-query schema accepts what the worker accepts from an execution, and refuses what it refuses", () => {
+  test("the reads' timeout is under the most service-api accepts, and leaves room for the worker's own limits", () => {
+    for (const slug of READ_ACTIONS) {
+      const timeoutMs = read(slug).annotations.timeout_ms;
+      expect(ephemeralTimeoutMs(read(slug))).toBe(timeoutMs);
+      expect(timeoutMs).toBeLessThan(EPHEMERAL_TIMEOUT_MAX_MS);
+      expect(timeoutMs).toBeGreaterThan(DEFAULT_STATEMENT_TIMEOUT_MS + DEFAULT_CONNECT_TIMEOUT_MS);
+    }
+  });
+
+  test("the run-query schema accepts what the worker accepts, and refuses what it refuses", () => {
     const valid = ajv.compile(read("run-query").parameters.schema);
     const cases: Array<Record<string, unknown>> = [
-      { sql: "select 1" },
-      { sql: "select 1", limit: 1000 },
-      { sql: "x".repeat(SQL_MAX) },
-      { sql: "" },
-      { sql: "select 1", limit: 0 },
-      { sql: "select 1", limit: 1001 },
-      { sql: "select 1", limit: 1.5 },
       { sql: "select 1", reply_key: REPLY_KEY },
-      { limit: 10 },
-      { sql: "select 1", other: 1 },
+      { sql: "select 1", limit: 1000, reply_key: REPLY_KEY },
+      { sql: "x".repeat(SQL_MAX), reply_key: REPLY_KEY },
+      { sql: "", reply_key: REPLY_KEY },
+      { sql: "select 1", limit: 0, reply_key: REPLY_KEY },
+      { sql: "select 1", limit: 1001, reply_key: REPLY_KEY },
+      { sql: "select 1", limit: 1.5, reply_key: REPLY_KEY },
+      { sql: "select 1", reply_key: "short" },
+      { sql: "select 1" },
+      { sql: "select 1", reply_key: REPLY_KEY, other: 1 },
     ];
     for (const parameters of cases) {
       let accepted = true;
       try {
-        parseReadParameters("run-query", parameters, { replyKey: REPLY_KEY });
+        parseReadParameters("run-query", parameters);
       } catch {
         accepted = false;
       }
@@ -114,12 +124,10 @@ describe("the action specifications the service publishes", () => {
     }
   });
 
-  test("describe-database takes no parameter at all; the reply key of an execution must be usable", () => {
-    const valid = ajv.compile(read("describe-database").parameters.schema);
-    expect(valid({})).toBe(true);
-    expect(valid({ reply_key: REPLY_KEY })).toBe(false);
-    expect(parseReadParameters("describe-database", {}, { replyKey: REPLY_KEY })).toEqual({ replyKey: REPLY_KEY });
-    expect(() => parseReadParameters("describe-database", { reply_key: REPLY_KEY }, { replyKey: REPLY_KEY })).toThrow("unexpected parameter(s): reply_key");
-    for (const replyKey of [undefined, "short", 7]) expect(() => parseReadParameters("describe-database", {}, { replyKey })).toThrow("reply_key is required");
+  test("the annotations: only execution ephemeral counts, and a timeout service-api would not accept is the most it does", () => {
+    for (const annotations of [undefined, null, {}, { execution: "durable" }, { execution: true }, "ephemeral", ["ephemeral"]]) expect(isEphemeral({ annotations })).toBe(false);
+    expect(isEphemeral(undefined)).toBe(false);
+    expect(ephemeralTimeoutMs({ annotations: { execution: "ephemeral", timeout_ms: 15000 } })).toBe(15000);
+    for (const timeout_ms of [undefined, 0, -1, 1.5, "20000", 60000]) expect(ephemeralTimeoutMs({ annotations: { execution: "ephemeral", timeout_ms } })).toBe(EPHEMERAL_TIMEOUT_MAX_MS);
   });
 });

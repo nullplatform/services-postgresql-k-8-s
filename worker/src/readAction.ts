@@ -11,9 +11,10 @@
  * specification and its parameters are read back from service-api. Then, per delivery:
  *
  *   1. verify: the action is `pending`, its specification is the link's own read action of that
- *      slug, the link is active (or updating), the parameters are valid and the action names its
- *      creator. Anything else is left alone (`ignored`), except refusals any run would make the same
- *      way (BAD_REQUEST, LINK_ACCESS_DENIED for no creator), which fail the action with their code.
+ *      slug and not ephemeral (an ephemeral one runs only through ephemeral.ts), the link is active
+ *      (or updating), the parameters are valid and the action names its creator. Anything else is
+ *      left alone (`ignored`), except refusals any run would make the same way (BAD_REQUEST,
+ *      LINK_ACCESS_DENIED for no creator), which fail the action with their code.
  *   2. a light claim: PATCH `in_progress` with a random claim token. No settle and read-back as
  *      run-statement does: a duplicate read is harmless, and only the run whose claim is still
  *      stored reports (step 5).
@@ -37,7 +38,7 @@ import type { DatabaseConnection, ResolveConnection } from "./connection";
 import { type Link, type LinkActionReport, type Platform, PlatformError } from "./platform";
 import { codeOf, logText } from "./logText";
 import { type Database, type QueryResult, QueryError, redact } from "./postgres";
-import { CommandError, READ_ACTIONS, type ReadActionSlug, type ReadParameters, parseReadParameters } from "./protocol";
+import { CommandError, READ_ACTIONS, type ReadActionSlug, type ReadParameters, isEphemeral, parseReadParameters } from "./protocol";
 import { SEALED_MAX_BYTES, type Sealed, type SealedPayload, checkReplyKey, seal } from "./seal";
 
 /** What the user who created the action must hold at the link's NRN, per read. */
@@ -81,12 +82,13 @@ async function verify(platform: Platform, linkId: string, actionId: string): Pro
   const action = await platform.getLinkAction(linkId, actionId);
   // `pending_create`: an approval holds it. Anything else: another run has it, or it ended.
   if (action.status !== "pending") throw new CommandError(`action ${actionId} is ${action.status ?? "unknown"}, not pending`, 409, "ACTION_NOT_PENDING");
-  // An ephemeral action is a permission: it runs only through an execution service-api records (ephemeral.ts), never from this delivery.
-  if (action.execution_mode === "ephemeral") throw new CommandError(`action ${actionId} is ephemeral: it runs only through its executions`, 409, "ACTION_IS_EPHEMERAL");
   const link = await platform.getLink(linkId, { secrets: false });
   if (!link.specification_id) throw new CommandError(`link ${linkId} names no specification`, 409, "LINK_NOT_READY");
-  const slug = (await platform.listLinkActionSpecifications(link.specification_id)).find((spec) => spec.id === action.specification_id)?.slug;
+  const specification = (await platform.listLinkActionSpecifications(link.specification_id)).find((spec) => spec.id === action.specification_id);
+  const slug = specification?.slug;
   if (!isReadSlug(slug)) throw new CommandError(`action ${actionId} is not one of the link's read actions (${READ_ACTIONS.join(", ")})`, 403, "NOT_A_READ_ACTION");
+  // An ephemeral action runs only through its execute call (ephemeral.ts): this delivery leaves it alone.
+  if (isEphemeral(specification)) throw new CommandError(`action ${actionId} is ephemeral: it runs only through its execute call`, 409, "ACTION_IS_EPHEMERAL");
   if (link.status !== "active" && link.status !== "updating") throw new CommandError(`link ${linkId} is not active (status ${link.status ?? "unknown"})`, 409, "LINK_NOT_READY");
   const parameters = parseReadParameters(slug, action.parameters);
   // A key no result can be sealed to is refused now, not after the database did the work.

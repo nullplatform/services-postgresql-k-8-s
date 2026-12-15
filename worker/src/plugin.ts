@@ -2,10 +2,10 @@
  * The worker: one plugin, three routes, all link actions of the database's link.
  *
  *   ephemeral-read: every `service:action:execute` delivery, the synchronous execution of an
- *   ephemeral read (ephemeral.ts), answered on stdout in the same call, sealed to the execution's
+ *   ephemeral read (ephemeral.ts), answered on stdout in the same call, sealed to the action's own
  *   reply key; never a PATCH, and never another route, whatever its slug.
- *   read-action: `describe-database` and `run-query` (readAction.ts), every read of the query
- *   explorer, its result sealed to the browser tab that asked for it.
+ *   read-action: `describe-database` and `run-query` (readAction.ts) when their specification is
+ *   not ephemeral, its result sealed to the browser tab that asked for it.
  *   run-statement: the link's `run-statement` action (statement.ts), every write, run and reported
  *   on the action once service-api (and any approval configured for it) let it through.
  *
