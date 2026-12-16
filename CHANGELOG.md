@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.0](https://github.com/nullplatform/services-postgresql-k-8-s/compare/v1.3.0...v1.4.0) (2026-12-16)
+
+
+### Features
+
+* **query-explorer:** add the worker and the link actions it runs ([08f33af](https://github.com/nullplatform/services-postgresql-k-8-s/commit/08f33af7679fdf2303d98f7197de8993cac322da))
+
 ## [1.3.0](https://github.com/nullplatform/services-postgresql-k-8-s/compare/v1.2.5...v1.3.0) (2026-11-19)
 
 
