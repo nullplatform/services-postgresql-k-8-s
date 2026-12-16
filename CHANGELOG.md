@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.4.1](https://github.com/nullplatform/services-postgresql-k-8-s/compare/v1.4.0...v1.4.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **deps:** bump nullplatform/scopes/worker-bridge from 2.0.7 to 2.0.9 ([#46](https://github.com/nullplatform/services-postgresql-k-8-s/issues/46)) ([48d6802](https://github.com/nullplatform/services-postgresql-k-8-s/commit/48d6802f521d7622b96a2bedabfbacd97497b53b))
+* **deps:** update dependency helm/helm to v3.22.2 ([#47](https://github.com/nullplatform/services-postgresql-k-8-s/issues/47)) ([ad3d8ee](https://github.com/nullplatform/services-postgresql-k-8-s/commit/ad3d8eeb67556ccf39c84f18f093b8a7f08710ef))
+
 ## [1.4.0](https://github.com/nullplatform/services-postgresql-k-8-s/compare/v1.3.0...v1.4.0) (2026-12-16)
 
 
