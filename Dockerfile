@@ -1,10 +1,31 @@
 # syntax=docker/dockerfile:1
 #
-# postgres-db (k8s) service worker image — the in-cluster Postgres service
-# built on the lean gRPC worker bridge. The bridge dials over gRPC and runs
-# the bash entrypoint on each package-exec action; this image adds the
-# tooling the helm/kubectl steps need and bakes the service in, so the
-# channel needs no cmdline.
+# services/postgresql-k8s worker image: the in-cluster Postgres service and the query explorer in one
+# worker. The controlplane agent dials it over gRPC and hands it every command: the query explorer's
+# three link actions (describe-database, run-query, run-statement) are run by the worker itself, and
+# only on a worker given a connection resolver (SQL_BROWSER_RESOLVER), which runs nothing else; on a
+# worker without one, everything else runs the service's bash entrypoint exactly as worker-bridge
+# does. See worker/README.md.
+
+# ── stage 1: compile the worker (worker/) to a static musl binary ──────────
+# The same bun the worker is tested with (.github/workflows/worker.yml bun-version): move both together.
+# It runs on the builder's own platform and cross-compiles for TARGETARCH, so a multi-platform build
+# never runs bun under emulation (the dependencies are plain JavaScript, nothing native to rebuild).
+FROM --platform=$BUILDPLATFORM oven/bun:1.4.2-alpine AS build
+WORKDIR /w
+COPY worker/package.json worker/bun.lock worker/.npmrc ./
+RUN bun install --frozen-lockfile --production
+COPY worker/src ./src
+ARG TARGETARCH
+RUN if [ "$TARGETARCH" = "arm64" ]; then t=bun-linux-arm64-musl; else t=bun-linux-x64-musl; fi; \
+    bun build --compile --target="$t" ./src/index.ts --outfile /w/worker
+
+# ── stage 2: worker-bridge's runtime, with our worker as its entrypoint ────
+# The base brings what the bash service needs, as the bridge does: bash, jq, curl, ca-certificates,
+# the np CLI on the default PATH, the libstdc++/libgcc a bun musl binary links, the app user (10001)
+# with a writable HOME, NP_AGENT_PLUGIN=np-agent-v1 and ENTRYPOINT ["worker"]. Only its `worker`
+# binary (the bridge) is replaced, by ours, which keeps the bridge's behaviour for every command that
+# is not one of the query explorer's link actions.
 FROM public.ecr.aws/nullplatform/scopes/worker-bridge:2.0.7
 
 # Tooling the workflows call (the bridge base stays minimal on purpose):
@@ -25,11 +46,15 @@ RUN curl -fsSL -o /usr/local/bin/kubectl \
       | tar -xz -C /usr/local/bin --strip-components=1 "linux-${TARGETARCH}/helm" \
     && kubectl version --client && helm version
 
-# Bake the service in and point the bridge at its entrypoint + service path.
-# Bake the service in. --chown so the files belong to the uid this image runs
-# as: `np` chmods the action script in place at runtime, and a root-owned tree
-# would be read-only for the non-root user.
-COPY --chown=10001:10001 . /app/pkg
+# The worker in the bridge's place: the base's ENTRYPOINT ["worker"] starts it.
+COPY --from=build /w/worker /usr/local/bin/worker
+
+# Bake the service in and point the worker at its entrypoint + service path.
+# --chown so the files belong to the uid this image runs as: `np` chmods the
+# action script in place at runtime, and a root-owned tree would be read-only
+# for the non-root user. Only the service: the worker's sources are compiled
+# into the binary above.
+COPY --chown=10001:10001 postgres-db /app/pkg/postgres-db
 ENV NP_PACKAGE_NAME=postgres-db \
     NP_SERVICE_PATH=/app/pkg/postgres-db \
     NP_SCOPE_ENTRYPOINT=/app/pkg/postgres-db/entrypoint/entrypoint

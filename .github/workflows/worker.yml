@@ -1,0 +1,33 @@
+name: worker
+
+# The image's worker (worker/): tests, typecheck and lint. Runs on every pull request, and gates
+# the release (release.yml calls it before publishing the image): the root Dockerfile compiles it
+# into the service's image, where it runs the query explorer's link actions and, on the service's
+# pin, hands every other command to the bash entrypoint.
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - run: bun install --frozen-lockfile
+      # The integration suites' database: postgres:16 in Docker, seeded with dev/seed.sql; the
+      # tests read its URLs from dev/.env. Without it they fail here (test/database.ts).
+      - run: bash dev/setup.sh
+      - run: bun run test
+      - run: bun run typecheck
+      - run: bun run lint

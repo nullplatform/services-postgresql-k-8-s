@@ -7,6 +7,9 @@ name: release
 # Chained on purpose: release-please creates tags with GITHUB_TOKEN, and
 # GitHub never triggers workflows from bot-token events.
 #
+# The image's worker (worker/, compiled into the image by the Dockerfile) must
+# pass its tests before anything is released.
+#
 # Recovery / backfill: dispatch with existing_tag to publish + finalize a tag
 # that already exists.
 #
@@ -29,7 +32,14 @@ permissions:
   id-token: write   # OIDC auth against AWS for the ECR push
 
 jobs:
+  # The worker baked into the image must pass its tests before anything is released.
+  worker:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/worker.yml
+
   release:
+    needs: worker
     uses: nullplatform/actions-nullplatform/.github/workflows/release-publish-oci.yml@v1
     with:
       image_name: services/postgresql-k8s
