@@ -427,9 +427,9 @@ bun run lint
 ```
 
 Run one action through the real worker against the local database, with nullplatform replaced by a stand-in that lives
-for that one run ([`dev/run.ts`](dev/run.ts): token, the pending action with a fresh reply key, the link and its action
-specifications, authz granted, the worker's PATCHes merged). A read's sealed result is printed opened, as the plugin
-opens it:
+for that one run ([`dev/run.ts`](dev/run.ts): token, the action, the link and its action specifications, authz granted,
+the worker's PATCHes merged). A read runs as its execute call does: the action `in_progress` with a fresh reply key
+bound to it, and a `service:action:execute` delivery. Its sealed answer is printed opened, as the plugin opens it:
 
 ```bash
 bun dev/run.ts describe-database
