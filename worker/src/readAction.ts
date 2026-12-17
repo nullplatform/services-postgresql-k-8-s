@@ -24,7 +24,10 @@
  *      plugin offers run-statement for) and runs it READ ONLY with `limit + 1` rows and 512 KiB of
  *      rows; describe-database lists the user schemas.
  *   5. the result, or the error with the database's own words, is SEALED to the reply key
- *      (seal.ts) and reported only if the action is still `in_progress` with this run's claim.
+ *      (seal.ts) and reported only if the action is still `in_progress` with this run's claim. The
+ *      read-back and the report are each tried again with REPORT_RETRY_MS's waits; an action that
+ *      cannot be read back, or whose report keeps being refused, is reported as REPORT_FAILED, so
+ *      it does not stay `in_progress`.
  *
  * What stays in clear on the action, readable by anyone with `service:action:read` on the link: its
  * parameters (the SQL text, the limit, the reply key, which is a public key), its creator, status
@@ -35,7 +38,7 @@
 import { randomUUID } from "node:crypto";
 import { classify } from "./classify";
 import type { DatabaseConnection, ResolveConnection } from "./connection";
-import { type Link, type LinkActionReport, type Platform, PlatformError } from "./platform";
+import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError, REPORT_RETRY_MS } from "./platform";
 import { codeOf, logText } from "./logText";
 import { type Database, type QueryResult, QueryError, redact } from "./postgres";
 import { CommandError, type QueryParameters, READ_ACTIONS, type ReadActionSlug, type ReadParameters, isEphemeral, parseReadParameters } from "./protocol";
@@ -51,9 +54,12 @@ export const ID = /^[A-Za-z0-9-]{1,64}$/;
 export const record = (x: unknown): Record<string, unknown> | undefined => (x && typeof x === "object" && !Array.isArray(x) ? (x as Record<string, unknown>) : undefined);
 export const isReadSlug = (slug: unknown): slug is ReadActionSlug => (READ_ACTIONS as readonly unknown[]).includes(slug);
 
-/** Whether a payload is a read link action: one of the read slugs, an action id and a link. */
+/**
+ * Whether a payload is a read link action: its specification's slug is one of the read slugs. Its
+ * action id and link are the handler's to check: a notification without them is answered `ignored`.
+ */
 export function isReadActionPayload(payload: Record<string, unknown>): boolean {
-  return isReadSlug(record(payload.specification)?.slug) && typeof payload.id === "string" && record(payload.link)?.id !== undefined;
+  return isReadSlug(record(payload.specification)?.slug);
 }
 
 /** What the agent is told: never the statement, the rows or the database's words. */
@@ -76,7 +82,7 @@ export interface Verified {
 
 /**
  * The action as service-api has it: `pending`, of the read action specification of the link's own
- * specification, on a link that is active, with valid parameters and a creator.
+ * specification, on a link that is active, never run, with valid parameters and a creator.
  */
 async function verify(platform: Platform, linkId: string, actionId: string): Promise<Verified> {
   const action = await platform.getLinkAction(linkId, actionId);
@@ -90,6 +96,9 @@ async function verify(platform: Platform, linkId: string, actionId: string): Pro
   // An ephemeral action runs only through its execute call (ephemeral.ts): this delivery leaves it alone.
   if (isEphemeral(specification)) throw new CommandError(`action ${actionId} is ephemeral: it runs only through its execute call`, 409, "ACTION_IS_EPHEMERAL");
   if (link.status !== "active" && link.status !== "updating") throw new CommandError(`link ${linkId} is not active (status ${link.status ?? "unknown"})`, 409, "LINK_NOT_READY");
+  // At most once: a run leaves its claim (or a refusal) in `results`, and service-api merges results
+  // key by key, so no PATCH removes them. A `pending` action with results was set back to pending.
+  if (record(action.results) && Object.keys(action.results!).length > 0) throw new CommandError(`action ${actionId} already ran`, 409, "ACTION_ALREADY_RUN");
   const parameters = parseReadParameters(slug, action.parameters);
   // A key no result can be sealed to is refused now, not after the database did the work.
   checkReplyKey(parameters.replyKey);
@@ -190,12 +199,14 @@ export interface ReadActionOptions {
   log?: (text: string) => void;
   /** The most bytes of plaintext one sealed result holds (SEALED_MAX_BYTES); the tests lower it. */
   sealMaxBytes?: number;
+  /** The waits before each new try of the read-back and of the final report (REPORT_RETRY_MS); the tests use zeros. */
+  reportRetryMs?: readonly number[];
 }
 
-export function createReadActionHandler({ platform, database, resolveConnection, log = (text: string) => console.error(text), sealMaxBytes = SEALED_MAX_BYTES }: ReadActionOptions): ReadActionHandler {
+export function createReadActionHandler({ platform, database, resolveConnection, log = (text: string) => console.error(text), sealMaxBytes = SEALED_MAX_BYTES, reportRetryMs = REPORT_RETRY_MS }: ReadActionOptions): ReadActionHandler {
   // In this process, an action id is taken before the first await, so a second delivery while the
   // first is being checked finds it taken. Released when the run ends: by then service-api no
-  // longer has it `pending`, and that is what turns any later delivery away.
+  // longer has it `pending`, or has its results, and that is what turns any later delivery away.
   const claimed = new Set<string>();
 
   async function run(linkId: string, actionId: string): Promise<ReadOutcome> {
@@ -264,26 +275,50 @@ export function createReadActionHandler({ platform, database, resolveConnection,
       report = { status: "failed", results: { error: { code }, ...(sealed ? { sealed } : {}) }, messages: [message("error", `${slug} failed: ${code}`)] };
     }
 
-    // Only the run whose claim is still stored reports: a later claim (a duplicate delivery) wins.
-    const current = await platform.getLinkAction(linkId, actionId);
-    if (current.status !== "in_progress" || record(current.results)?.claim !== token) {
-      log(`[sql-browser] ${slug} ${actionId}: another run holds the action now; this result is dropped`);
-      return { action_id: actionId, status: "ignored", code: "CLAIM_LOST", message: "another run holds the action; this run's result was dropped" };
-    }
-    const outcome = report!;
-    try {
-      await platform.updateLinkAction(linkId, actionId, outcome);
-    } catch (error) {
-      log(`[sql-browser] ${slug} ${actionId} could not be reported: ${logText(error, secrets)}`);
-      // Not answered (the network): the report may have landed, so nothing overwrites it.
-      if (!(error instanceof PlatformError)) return { action_id: actionId, status: "failed", code: "REPORT_FAILED", message: `${slug} could not be reported` };
-      // Answered with a refusal (too large for the API, or invalid): the requester is told the code, not left polling.
+    /** Ends the action as REPORT_FAILED, so the requester is not left polling; a failure to say even that is only logged. */
+    const reportFailed = async (): Promise<ReadOutcome> => {
       try {
         await platform.updateLinkAction(linkId, actionId, { status: "failed", results: { error: { code: "REPORT_FAILED" } }, messages: [message("error", `${slug} failed: REPORT_FAILED`)] });
       } catch (again) {
         log(`[sql-browser] ${slug} ${actionId}: not even its failure could be reported: ${logText(again, secrets)}`);
       }
       return { action_id: actionId, status: "failed", code: "REPORT_FAILED", message: `${slug} failed: REPORT_FAILED` };
+    };
+
+    // Only the run whose claim is still stored reports: a later claim (a duplicate delivery) wins.
+    let current: LinkAction | undefined;
+    for (let attempt = 0; current === undefined; attempt++) {
+      try {
+        current = await platform.getLinkAction(linkId, actionId);
+      } catch (error) {
+        const wait = reportRetryMs[attempt];
+        if (wait === undefined) {
+          log(`[sql-browser] ${slug} ${actionId} could not be read back after ${attempt + 1} tries: ${logText(error, secrets)}`);
+          return reportFailed();
+        }
+        await new Promise((resolve) => setTimeout(resolve, wait));
+      }
+    }
+    if (current.status !== "in_progress" || record(current.results)?.claim !== token) {
+      log(`[sql-browser] ${slug} ${actionId}: another run holds the action now; this result is dropped`);
+      return { action_id: actionId, status: "ignored", code: "CLAIM_LOST", message: "another run holds the action; this run's result was dropped" };
+    }
+    const outcome = report!;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await platform.updateLinkAction(linkId, actionId, outcome);
+        break;
+      } catch (error) {
+        const wait = reportRetryMs[attempt];
+        if (wait === undefined) {
+          log(`[sql-browser] ${slug} ${actionId} could not be reported after ${attempt + 1} tries: ${logText(error, secrets)}`);
+          // Not answered (the network): the report may have landed, so nothing overwrites it.
+          if (!(error instanceof PlatformError)) return { action_id: actionId, status: "failed", code: "REPORT_FAILED", message: `${slug} could not be reported` };
+          // Answered with a refusal (too large for the API, or invalid): the requester is told the code, not left polling.
+          return reportFailed();
+        }
+        await new Promise((resolve) => setTimeout(resolve, wait));
+      }
     }
     log(`[sql-browser] ${slug} ${actionId} ${outcome.status}`);
     const code = outcome.status === "failed" ? (outcome.results!.error as { code: string }).code : undefined;
@@ -291,9 +326,9 @@ export function createReadActionHandler({ platform, database, resolveConnection,
   }
 
   return async (payload) => {
-    const actionId = String(payload.id);
-    const linkId = String(record(payload.link)!.id);
-    if (!ID.test(actionId) || !ID.test(linkId)) return { action_id: actionId, status: "ignored", code: "BAD_REQUEST", message: "the action or link id is malformed" };
+    const actionId = typeof payload.id === "string" ? payload.id : "";
+    const linkId = String(record(payload.link)?.id ?? "");
+    if (!ID.test(actionId) || !ID.test(linkId)) return { action_id: actionId, status: "ignored", code: "BAD_REQUEST", message: "the action or link id is missing or malformed" };
     if (claimed.has(actionId)) return { action_id: actionId, status: "ignored", code: "ALREADY_TAKEN", message: `action ${actionId} is already being run by this worker` };
     claimed.add(actionId);
     try {

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { DatabaseConnection } from "../src/connection";
-import type { Link, LinkAction, LinkActionReport, Platform } from "../src/platform";
+import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError } from "../src/platform";
 import { type Database, type DatabaseDescription, QueryError, type QueryResult, type TransactionMode } from "../src/postgres";
 import { LINK_PERMISSION, createReadActionHandler, fitRows, isReadActionPayload } from "../src/readAction";
 import { type Sealed, type SealedPayload, createReplyKey, openSealed } from "../src/seal";
@@ -16,17 +16,17 @@ const SPECS = [
   { id: "as-run", slug: "run-statement" },
 ];
 const SPEC_OF = { "describe-database": "as-describe", "run-query": "as-query" } as const;
-// Distinctive values: any appearance of one in clear (results, messages, the log) is a leak.
+// Distinctive values: none may appear in clear (results, messages, the log).
 const PASSWORD = "s3cret-Example-0001";
-const SQL = "select secret_column from leaky_table where marker = 'needle-0001'";
+const SQL = "select secret_column from private_notes where marker = 'needle-0001'";
 const ROW_VALUE = "row-value-0002";
-const DB_WORDS = 'relation "leaky_table" does not exist';
+const DB_WORDS = 'relation "private_notes" does not exist';
 const CONNECTION: DatabaseConnection = { host: "db", port: 5432, database: "shop", user: "app", password: PASSWORD, ssl: false };
 const ANSWER: QueryResult = { columns: [{ name: "secret_column", type: "text" }], rows: [[ROW_VALUE], ["second"]], row_count: 2, truncated: false, cut_cells: [], elapsed_ms: 4, command: "SELECT" };
-const DESCRIPTION: DatabaseDescription = { engine: "postgresql", database: "shop", schemas: [{ name: "public", tables: [{ name: "leaky_table", kind: "table", columns: [{ name: "secret_column", type: "text", nullable: true }] }] }], truncated: false };
+const DESCRIPTION: DatabaseDescription = { engine: "postgresql", database: "shop", schemas: [{ name: "public", tables: [{ name: "private_notes", kind: "table", columns: [{ name: "secret_column", type: "text", nullable: true }] }] }], truncated: false };
 
 const isRecord = (x: unknown): x is Record<string, unknown> => Boolean(x) && typeof x === "object" && !Array.isArray(x);
-/** lodash `merge` as service-api applies it to results (ActionInstanceService.update): objects deep, the rest replaced. */
+/** A deep merge, as service-api applies a report's results: objects deep, the rest replaced. */
 function merge(into: Record<string, unknown>, from: Record<string, unknown>): Record<string, unknown> {
   for (const [key, value] of Object.entries(from)) into[key] = isRecord(value) && isRecord(into[key]) ? merge(into[key] as Record<string, unknown>, value) : structuredClone(value);
   return into;
@@ -86,7 +86,7 @@ function setup(action: Partial<LinkAction> & { parameters?: Record<string, unkno
   const logged: string[] = [];
   const handler = createReadActionHandler({ platform, database, resolveConnection: async () => CONNECTION, log: (text) => void logged.push(text), ...(options.sealMaxBytes ? { sealMaxBytes: options.sealMaxBytes } : {}) });
   // The envelope names the action; its parameters are not what runs (service-api's are).
-  const payload = { id: "act-1", action: "service:action:create", specification: { id: stored.specification_id, slug }, link: { id: "lnk-1" }, parameters: { sql: "select 'forged'", reply_key: "forged" } };
+  const payload = { id: "act-1", action: "service:action:create", specification: { id: stored.specification_id, slug }, link: { id: "lnk-1" }, parameters: { sql: "select 'from the notification'", reply_key: "from-the-notification" } };
   const open = (): SealedPayload => openSealed(stored.results!.sealed as Sealed, client.privateKey, "act-1");
   /** Everything a viewer of the action or the worker's log reads in clear. */
   const clear = () => JSON.stringify({ results: { ...stored.results, sealed: undefined }, messages: reports.flatMap((report) => report.messages ?? []), logged });
@@ -94,12 +94,14 @@ function setup(action: Partial<LinkAction> & { parameters?: Record<string, unkno
 }
 
 describe("read actions: matching", () => {
-  test("describe-database and run-query of a link, with an action id; nothing else", () => {
+  test("by the specification's slug alone: describe-database and run-query, complete or not; nothing else", () => {
     expect(isReadActionPayload({ id: "a", specification: { slug: "run-query" }, link: { id: "l" } })).toBe(true);
     expect(isReadActionPayload({ id: "a", specification: { slug: "describe-database" }, link: { id: "l" } })).toBe(true);
+    // Incomplete, it is still a read: the handler answers it ignored, it never goes to bash.
+    expect(isReadActionPayload({ id: "a", specification: { slug: "run-query" } })).toBe(true);
+    expect(isReadActionPayload({ specification: { slug: "run-query" }, link: { id: "l" } })).toBe(true);
     expect(isReadActionPayload({ id: "a", specification: { slug: "run-statement" }, link: { id: "l" } })).toBe(false);
-    expect(isReadActionPayload({ id: "a", specification: { slug: "run-query" } })).toBe(false);
-    expect(isReadActionPayload({ specification: { slug: "run-query" }, link: { id: "l" } })).toBe(false);
+    expect(isReadActionPayload({ id: "a", slug: "run-query", specification: { slug: "database-user" }, link: { id: "l" } })).toBe(false);
     expect(isReadActionPayload({ id: "a", slug: "run-query", specification: { slug: "sql_browser" }, action: "catalog:action:create" })).toBe(false);
   });
 
@@ -190,11 +192,13 @@ describe("read actions: left alone", () => {
     expect(ran).toHaveLength(1);
   });
 
-  test("malformed ids are ignored without a request", async () => {
-    const { handler, payload, reports } = setup();
-    expect(await handler({ ...payload, id: "../act" })).toMatchObject({ status: "ignored", code: "BAD_REQUEST" });
-    expect(await handler({ ...payload, link: { id: "lnk 1" } })).toMatchObject({ status: "ignored", code: "BAD_REQUEST" });
+  test("missing or malformed ids are ignored without a request", async () => {
+    const { handler, payload, reports, asked } = setup();
+    for (const incomplete of [{ ...payload, id: "../act" }, { ...payload, link: { id: "lnk 1" } }, { ...payload, id: undefined }, { ...payload, id: 7 }, { ...payload, link: undefined }, { ...payload, link: null }, { ...payload, link: {} }]) {
+      expect(await handler(incomplete)).toMatchObject({ status: "ignored", code: "BAD_REQUEST" });
+    }
     expect(reports).toEqual([]);
+    expect(asked).toEqual([]);
   });
 });
 
@@ -264,7 +268,7 @@ describe("read actions: refused or failed after the claim", () => {
       ["insert into tasks (title) values ('x')", "WRITE_STATEMENT"],
       ["delete from tasks", "DESTRUCTIVE_STATEMENT"],
       ["drop table tasks", "DESTRUCTIVE_STATEMENT"],
-      // Not a write, but it ends the application's connections: never run as a read (S1).
+      // Not a write, but it ends the application's connections: never run as a read.
       ["select pg_terminate_backend(pid) from pg_stat_activity", "DESTRUCTIVE_STATEMENT"],
     ];
     for (const [sql, code] of cases) {
@@ -292,7 +296,7 @@ describe("read actions: refused or failed after the claim", () => {
     const opened = open();
     expect(opened).toMatchObject({ ok: false, error: { status: 400, code: "QUERY_FAILED", sqlstate: "42P01", position: 27, message: expect.stringContaining(DB_WORDS) } });
     expect(JSON.stringify(opened)).not.toContain(PASSWORD);
-    expect(clear()).not.toContain("leaky_table");
+    expect(clear()).not.toContain("private_notes");
     // The log names the code, the SQLSTATE and the position, never the database's words.
     expect(logged).toContain("[sql-browser] run-query act-1 failed: QUERY_FAILED (SQLSTATE 42P01) (position 27)");
   });
@@ -372,8 +376,7 @@ describe("read actions: one run reports", () => {
     expect(reports).toHaveLength(2);
   });
 
-  test("a final report the API refuses becomes REPORT_FAILED, so the requester is not left polling", async () => {
-    const { PlatformError } = await import("../src/platform");
+  test("a final report the API keeps refusing becomes REPORT_FAILED after four tries, so the requester is not left polling", async () => {
     const api = setup();
     let calls = 0;
     const platform = {
@@ -390,17 +393,144 @@ describe("read actions: one run reports", () => {
       },
     } as unknown as Platform;
     const database: Database = { describe: async () => DESCRIPTION, query: async () => ANSWER };
-    const handler = createReadActionHandler({ platform, database, resolveConnection: async () => CONNECTION, log: () => {} });
+    const handler = createReadActionHandler({ platform, database, resolveConnection: async () => CONNECTION, log: () => {}, reportRetryMs: [0, 0, 0] });
     expect(await handler(api.payload)).toMatchObject({ status: "failed", code: "REPORT_FAILED" });
-    expect(calls).toBe(3);
+    // The claim, four tries of the result, then REPORT_FAILED.
+    expect(calls).toBe(6);
     expect(api.stored).toMatchObject({ status: "failed", results: { error: { code: "REPORT_FAILED" } } });
+  });
+});
+
+describe("read actions: the read-back before the report", () => {
+  /** A service-api whose reads of the action answer HTTP 503 from the `from`-th one on (the first is the handler's own check), `times` times. */
+  async function flakyReadBack(from: number, times: number) {
+    const api = setup();
+    let reads = 0;
+    const platform = {
+      getLinkAction: async () => {
+        reads += 1;
+        if (reads >= from && reads < from + times) throw new PlatformError("GET /link/lnk-1/action/act-1 answered HTTP 503", 502);
+        return structuredClone(api.stored);
+      },
+      getLink: async () => LINK,
+      listLinkActionSpecifications: async () => SPECS,
+      isActionGranted: async () => true,
+      updateLinkAction: async (_l: string, _a: string, report: LinkActionReport) => {
+        api.reports.push(structuredClone(report));
+        if (report.status) api.stored.status = report.status;
+        api.stored.results = merge(api.stored.results ?? {}, report.results ?? {});
+      },
+    } as unknown as Platform;
+    const database: Database = { describe: async () => DESCRIPTION, query: async () => ANSWER };
+    const handler = createReadActionHandler({ platform, database, resolveConnection: async () => CONNECTION, log: () => {}, reportRetryMs: [0, 0, 0] });
+    return { ...api, handler, reads: () => reads };
+  }
+
+  test("a read-back that keeps failing ends the action as REPORT_FAILED instead of leaving it in_progress", async () => {
+    const api = await flakyReadBack(2, Infinity);
+    expect(await api.handler(api.payload)).toMatchObject({ status: "failed", code: "REPORT_FAILED" });
+    expect(api.reads()).toBe(5);
+    expect(api.reports.map((report) => report.status)).toEqual(["in_progress", "failed"]);
+    expect(api.stored).toMatchObject({ status: "failed", results: { error: { code: "REPORT_FAILED" } } });
+  });
+
+  test("a read-back that fails once is tried again, and the result is reported", async () => {
+    const api = await flakyReadBack(2, 1);
+    expect(await api.handler(api.payload)).toMatchObject({ status: "success" });
+    expect(api.reads()).toBe(3);
+    expect(api.reports.map((report) => report.status)).toEqual(["in_progress", "success"]);
+    expect(api.open()).toMatchObject({ ok: true, data: ANSWER });
+  });
+});
+
+describe("read actions: the final report's retries", () => {
+  /** A service-api whose final PATCHes (the ones with the result) throw `error`, `times` times. */
+  function flakyReport(times: number, error: Error) {
+    const api = setup();
+    let tries = 0;
+    const platform = {
+      getLinkAction: async () => structuredClone(api.stored),
+      getLink: async () => LINK,
+      listLinkActionSpecifications: async () => SPECS,
+      isActionGranted: async () => true,
+      updateLinkAction: async (_l: string, _a: string, report: LinkActionReport) => {
+        if (report.status === "success" && tries++ < times) throw error;
+        api.reports.push(structuredClone(report));
+        if (report.status) api.stored.status = report.status;
+        api.stored.results = merge(api.stored.results ?? {}, report.results ?? {});
+      },
+    } as unknown as Platform;
+    const database: Database = { describe: async () => DESCRIPTION, query: async () => ANSWER };
+    const handler = createReadActionHandler({ platform, database, resolveConnection: async () => CONNECTION, log: () => {}, reportRetryMs: [0, 0, 0] });
+    return { ...api, handler, tries: () => tries };
+  }
+
+  test.each([
+    ["HTTP 503", new PlatformError("PATCH /link/lnk-1/action/act-1 answered HTTP 503", 502)],
+    ["no answer", new Error("socket hang up")],
+  ])("a final report lost once (%s) is tried again, and the result is reported", async (_case, error) => {
+    const api = flakyReport(1, error);
+    expect(await api.handler(api.payload)).toMatchObject({ status: "success" });
+    expect(api.tries()).toBe(2);
+    expect(api.reports.map((report) => report.status)).toEqual(["in_progress", "success"]);
+    expect(api.open()).toMatchObject({ ok: true, data: ANSWER });
+  });
+
+  test("a final report that never gets an answer is not overwritten, after four tries", async () => {
+    const api = flakyReport(Infinity, new Error("socket hang up"));
+    expect(await api.handler(api.payload)).toMatchObject({ status: "failed", code: "REPORT_FAILED" });
+    expect(api.tries()).toBe(4);
+    expect(api.reports.map((report) => report.status)).toEqual(["in_progress"]);
+  });
+});
+
+describe("read actions: at most once", () => {
+  test("a read that ran, set back to pending (its claim nulled or not): left alone with ACTION_ALREADY_RUN, as it is, run once", async () => {
+    for (const rearm of [{}, { claim: null }]) {
+      const { handler, payload, stored, reports, ran } = setup();
+      expect(await handler(payload)).toMatchObject({ status: "success" });
+      const rearmed = { ...structuredClone(stored), status: "pending", results: { ...structuredClone(stored.results), ...rearm } };
+      Object.assign(stored, structuredClone(rearmed));
+      const reported = reports.length;
+      expect(await handler(payload)).toMatchObject({ status: "ignored", code: "ACTION_ALREADY_RUN" });
+      expect(stored).toEqual(rearmed);
+      expect(reports).toHaveLength(reported);
+      expect(ran).toHaveLength(1);
+    }
+  });
+
+  test("a read that ran, set back to pending with another reply key: nothing sealed to the new key", async () => {
+    const { handler, payload, stored, open, ran } = setup({ specification_id: "as-describe" });
+    const describePayload = { ...payload, specification: { id: "as-describe", slug: "describe-database" } };
+    expect(await handler(describePayload)).toMatchObject({ status: "success" });
+    const sealed = stored.results!.sealed;
+    const other = createReplyKey();
+    stored.status = "pending";
+    stored.parameters = { reply_key: other.replyKey };
+    expect(await handler(describePayload)).toMatchObject({ status: "ignored", code: "ACTION_ALREADY_RUN" });
+    expect(stored.status).toBe("pending");
+    expect(stored.results!.sealed).toEqual(sealed);
+    expect(open()).toMatchObject({ ok: true });
+    expect(ran).toHaveLength(1);
+  });
+
+  test("a refused read, set back to pending with valid parameters: left alone as it is, never run", async () => {
+    const { handler, payload, stored, reports, ran, asked, client } = setup({ parameters: { sql: "   ", reply_key: createReplyKey().replyKey } });
+    expect(await handler(payload)).toMatchObject({ status: "failed", code: "BAD_REQUEST" });
+    const rearmed = { ...structuredClone(stored), status: "pending", parameters: { sql: SQL, limit: 50, reply_key: client.replyKey } };
+    Object.assign(stored, structuredClone(rearmed));
+    expect(await handler(payload)).toMatchObject({ status: "ignored", code: "ACTION_ALREADY_RUN" });
+    expect(stored).toEqual(rearmed);
+    expect(reports).toHaveLength(1);
+    expect(ran).toEqual([]);
+    expect(asked).toEqual([]);
   });
 });
 
 describe("read actions: nothing in clear", () => {
   test("no statement, row, schema or database text in the results, the messages, the log or the outcome", async () => {
     const outcomes: unknown[] = [];
-    const leaks = [SQL, "needle-0001", ROW_VALUE, "secret_column", "leaky_table", DB_WORDS, PASSWORD];
+    const distinctive = [SQL, "needle-0001", ROW_VALUE, "secret_column", "private_notes", DB_WORDS, PASSWORD];
     const runs = [
       setup(),
       setup({ specification_id: "as-describe" }),
@@ -413,7 +543,7 @@ describe("read actions: nothing in clear", () => {
       const slug = run.stored.specification_id === "as-describe" ? "describe-database" : "run-query";
       outcomes.push(await run.handler({ ...run.payload, specification: { id: run.stored.specification_id, slug } }));
       const seen = `${run.clear()}${JSON.stringify(outcomes.at(-1))}`;
-      for (const leak of leaks) expect(seen).not.toContain(leak);
+      for (const value of distinctive) expect(seen).not.toContain(value);
     }
   });
 });

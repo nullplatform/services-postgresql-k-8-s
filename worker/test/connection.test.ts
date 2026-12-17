@@ -3,7 +3,7 @@ import { ConnectionConfigError, configuredResolver, createDevResolver, createPos
 import { PlatformError, type Link, type Service } from "../src/platform";
 import { CommandError } from "../src/protocol";
 
-// A distinctive value: any appearance of it in a message is a leak.
+// A distinctive value: no message may contain it.
 const PASSWORD = "s3cr3t-Example-0001";
 
 /** nullplatform as the resolver reads it: one service, its specification, and the link with its secrets. Every read is recorded. */
@@ -87,17 +87,14 @@ describe("connection: the resolver the worker starts with", () => {
   });
 
   test("SQL_BROWSER_DEV_DATABASE_URL selects it", async () => {
-    const configured = configuredResolver({ SQL_BROWSER_DEV_DATABASE_URL: `postgresql://browser_ro:${PASSWORD}@127.0.0.1:55440/shop` }, NO_PLATFORM);
+    const configured = configuredResolver({ SQL_BROWSER_DEV_DATABASE_URL: `postgresql://browser_ro:${PASSWORD}@127.0.0.1:55440/shop` }, NO_PLATFORM)!;
     expect(configured.name).toBe("dev");
     expect((await configured.resolve({ id: "lnk-1" })).database).toBe("shop");
   });
 
-  test("with no resolver configured there is none: the worker is told why", () => {
-    for (const env of [{}, { SQL_BROWSER_DEV_DATABASE_URL: "" }, { DATABASE_URL: `postgresql://u:${PASSWORD}@host/db` }]) {
-      const error = refusal(() => configuredResolver(env, NO_PLATFORM));
-      expect(error.message).toStartWith("no connection resolver is configured");
-      expect(error.message).toContain("SQL_BROWSER_DEV_DATABASE_URL");
-      expect(error.message).toContain("SQL_BROWSER_RESOLVER=postgres-db");
+  test("with neither setting there is no resolver: the worker does not run the query explorer", () => {
+    for (const env of [{}, { SQL_BROWSER_DEV_DATABASE_URL: "" }, { SQL_BROWSER_RESOLVER: "" }, { DATABASE_URL: `postgresql://u:${PASSWORD}@host/db` }]) {
+      expect(configuredResolver(env, NO_PLATFORM)).toBeUndefined();
     }
   });
 
@@ -108,8 +105,8 @@ describe("connection: the resolver the worker starts with", () => {
 
 describe("connection: links of the in-cluster PostgreSQL service", () => {
   // As the service's scripts leave them: write_service_outputs on the service, write_link_outputs on the link.
-  const service: Service = { id: "svc-1", specification_id: "spec-1", attributes: { hostname: "10.100.20.7", port: 5432, dbname: "transactions_db", k8s_secret_name: "x", helm_release_name: "y" } };
-  const verified: Link = { id: "lnk-1", status: "active", service_id: "svc-1", attributes: { username: "usrabc", password: null, permisions: { read: true, write: false, admin: false } } };
+  const service: Service = { id: "svc-1", specification_id: "spec-1", attributes: { hostname: "db.example.internal", port: 5432, dbname: "appdb", k8s_secret_name: "x", helm_release_name: "y" } };
+  const verified: Link = { id: "lnk-1", status: "active", service_id: "svc-1", attributes: { username: "app_user", password: null, permisions: { read: true, write: false, admin: false } } };
   const secretLink: Link = { ...verified, attributes: { ...verified.attributes, password: PASSWORD } };
 
   const failure = async (work: Promise<unknown>): Promise<CommandError | PlatformError> => {
@@ -124,13 +121,19 @@ describe("connection: links of the in-cluster PostgreSQL service", () => {
 
   test("the address comes from the service, the user and password from the link, over plain TCP", async () => {
     const { platform, seen } = fakePlatform({ service, secretLink });
-    expect(await createPostgresDbResolver(platform)(verified)).toEqual({ host: "10.100.20.7", port: 5432, database: "transactions_db", user: "usrabc", password: PASSWORD, ssl: false });
+    expect(await createPostgresDbResolver(platform)(verified)).toEqual({ host: "db.example.internal", port: 5432, database: "appdb", user: "app_user", password: PASSWORD, ssl: false });
     // The secret read is the last one, after the service is known to be a PostgreSQL one.
     expect(seen).toEqual(["service svc-1", "specification spec-1", "link lnk-1 +secrets"]);
   });
 
+  test("the published package's specification (np-postgres-db) opens the same way", async () => {
+    const { platform, seen } = fakePlatform({ service, slug: "np-postgres-db", secretLink });
+    expect(await createPostgresDbResolver(platform)(verified)).toEqual({ host: "db.example.internal", port: 5432, database: "appdb", user: "app_user", password: PASSWORD, ssl: false });
+    expect(seen).toEqual(["service svc-1", "specification spec-1", "link lnk-1 +secrets"]);
+  });
+
   test("a link of any other service is refused before its secrets are read", async () => {
-    for (const slug of ["aws-s3-bucket", "rds-postgres-db", null]) {
+    for (const slug of ["aws-s3-bucket", "rds-postgres-db", "np-postgres-db-x", "postgres", null]) {
       const { platform, seen } = fakePlatform({ service, slug, secretLink });
       const error = await failure(createPostgresDbResolver(platform)(verified));
       expect(error).toMatchObject({ status: 422, code: "SERVICE_NOT_SUPPORTED" });
@@ -153,7 +156,7 @@ describe("connection: links of the in-cluster PostgreSQL service", () => {
       expect(await failure(createPostgresDbResolver(platform)(verified))).toMatchObject({ status: 409, code: "LINK_NOT_READY" });
       expect(seen).not.toContain("link lnk-1 +secrets");
     }
-    for (const attributes of [undefined, { password: PASSWORD }, { username: "usrabc" }, { username: "usrabc", password: "" }]) {
+    for (const attributes of [undefined, { password: PASSWORD }, { username: "app_user" }, { username: "app_user", password: "" }]) {
       const { platform } = fakePlatform({ service, secretLink: { ...verified, attributes } });
       const error = await failure(createPostgresDbResolver(platform)(verified));
       expect(error).toMatchObject({ status: 409, code: "LINK_NOT_READY" });
@@ -170,9 +173,9 @@ describe("connection: links of the in-cluster PostgreSQL service", () => {
 
   test("SQL_BROWSER_RESOLVER=postgres-db selects it; an unknown name, or both settings at once, refuse", async () => {
     const { platform } = fakePlatform({ service, secretLink });
-    const configured = configuredResolver({ SQL_BROWSER_RESOLVER: "postgres-db" }, platform);
+    const configured = configuredResolver({ SQL_BROWSER_RESOLVER: "postgres-db" }, platform)!;
     expect(configured.name).toBe("postgres-db");
-    expect((await configured.resolve(verified)).database).toBe("transactions_db");
+    expect((await configured.resolve(verified)).database).toBe("appdb");
     expect(refusal(() => configuredResolver({ SQL_BROWSER_RESOLVER: "mysql" }, platform)).message).toContain("SQL_BROWSER_RESOLVER=mysql");
     const both = refusal(() => configuredResolver({ SQL_BROWSER_RESOLVER: "postgres-db", SQL_BROWSER_DEV_DATABASE_URL: `postgresql://u:${PASSWORD}@host/db` }, platform));
     expect(both.message).toContain("both set");

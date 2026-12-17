@@ -7,7 +7,7 @@ import { createStatementHandler, isStatementPayload, STATEMENT_PERMISSIONS } fro
 const LINK: Link = { id: "lnk-1", status: "active", specification_id: "ls-1", entity_nrn: "organization=1:account=2:namespace=3:application=4" };
 const SPECS = [{ id: "as-delete", slug: "delete-object" }, { id: "as-run", slug: "run-statement" }];
 const CONNECTION: DatabaseConnection = { host: "db", port: 5432, database: "shop", user: "app", password: "s3cret", ssl: false };
-const PAYLOAD = { id: "act-1", action: "service:action:update", specification: { id: "as-run", slug: "run-statement" }, link: { id: "lnk-1" }, parameters: { sql: "select 'forged'", kind: "write" } };
+const PAYLOAD = { id: "act-1", action: "service:action:update", specification: { id: "as-run", slug: "run-statement" }, link: { id: "lnk-1" }, parameters: { sql: "select 'from the notification'", kind: "write" } };
 
 interface Options {
   link?: Link;
@@ -18,8 +18,8 @@ interface Options {
 }
 
 /**
- * service-api as a fake that keeps one action: a PATCH merges results and replaces the status, as
- * ActionInstanceService.update does, and every read returns what is stored then.
+ * service-api as a fake that keeps one action: a PATCH merges results and replaces the status,
+ * and every read returns what is stored then.
  */
 function fakeServiceApi(action: Partial<LinkAction>, { link = LINK, granted = STATEMENT_PERMISSIONS }: Options = {}) {
   const stored: LinkAction = { id: "act-1", status: "pending", specification_id: "as-run", created_by: "user-7", results: {}, ...action };
@@ -61,14 +61,27 @@ function setup(action: Partial<LinkAction> & { parameters?: Record<string, unkno
   const { database, ran } = fakeDatabase(options);
   const logged: string[] = [];
   const handler = createStatementHandler({ platform: api.platform, database, resolveConnection: async () => CONNECTION, log: (text) => void logged.push(text), claimSettleMs: 0, reportRetryMs: [0, 0, 0] });
-  return { handler, payload: PAYLOAD, ran, logged, ...api };
+  return { handler, payload: PAYLOAD, database, ran, logged, ...api };
 }
 
 describe("run-statement", () => {
-  test("matches only the run-statement action of a link", () => {
+  test("matches by the specification's slug alone: run-statement, complete or not; nothing else", () => {
     expect(isStatementPayload({ id: "a", specification: { slug: "run-statement" }, link: { id: "l" } })).toBe(true);
+    // Incomplete, it is still a statement: the handler answers it ignored, it never goes to bash.
+    expect(isStatementPayload({ specification: { slug: "run-statement" } })).toBe(true);
+    expect(isStatementPayload({ id: "a", slug: "run-statement", specification: { slug: "database-user" }, link: { id: "l" } })).toBe(false);
     expect(isStatementPayload({ id: "a", specification: { slug: "delete-object" }, link: { id: "l" } })).toBe(false);
     expect(isStatementPayload({ id: "a", specification: { slug: "sql_browser" }, action: "catalog:action:create" })).toBe(false);
+  });
+
+  test("missing or malformed ids are ignored without a request", async () => {
+    const { handler, payload, reports, asked, ran } = setup({ parameters: { sql: "delete from tasks where id = 1", kind: "destructive" } });
+    for (const incomplete of [{ ...payload, id: "../act" }, { ...payload, link: { id: "lnk 1" } }, { ...payload, id: undefined }, { ...payload, id: 7 }, { ...payload, link: undefined }, { ...payload, link: null }, { ...payload, link: {} }]) {
+      expect(await handler(incomplete)).toMatchObject({ status: "ignored", message: "the action or link id is missing or malformed" });
+    }
+    expect(reports).toEqual([]);
+    expect(asked).toEqual([]);
+    expect(ran).toEqual([]);
   });
 
   test("runs the statement service-api has, not the envelope's, committed, and reports on the action", async () => {
@@ -94,6 +107,16 @@ describe("run-statement", () => {
     expect(ran[0]!.mode).toBe("write");
   });
 
+  test("a write that reads as a read runs as a write when declared destructive, and read-only when declared write", async () => {
+    const sql = "with added as (insert into tasks (title) values ('a') returning id) select * from added";
+    const destructive = setup({ parameters: { sql, kind: "destructive" } });
+    expect((await destructive.handler(destructive.payload)).status).toBe("success");
+    expect(destructive.ran).toEqual([{ sql, mode: "write" }]);
+    const write = setup({ parameters: { sql, kind: "write" } });
+    await write.handler(write.payload);
+    expect(write.ran).toEqual([{ sql, mode: "read" }]);
+  });
+
   test("leaves alone an action that is not pending, not run-statement, or on a link that is not ready", async () => {
     for (const [action, link] of [
       [{ status: "pending_create", parameters: { sql: "delete from t", kind: "destructive" } }, LINK],
@@ -115,7 +138,7 @@ describe("run-statement", () => {
     expect(ran).toHaveLength(1);
   });
 
-  // SQL-13: creating the action needs only service:action:create, so the worker asks for the link permissions itself.
+  // Creating the action needs only service:action:create, so the worker asks for the link permissions itself.
   describe("the creator's permissions on the link", () => {
     test("are asked for the user service-api recorded, at the link's NRN, before anything runs", async () => {
       const { handler, payload, asked } = setup({ parameters: { sql: "insert into t values (1)", kind: "write" } });
@@ -152,7 +175,7 @@ describe("run-statement", () => {
     });
   });
 
-  // SQL-6: the claim on service-api, not the process, decides which delivery runs the action.
+  // The claim on service-api, not the process, decides which delivery runs the action.
   describe("claiming the action", () => {
     test("two workers given the same pending action run it once", async () => {
       const api = fakeServiceApi({ parameters: { sql: "delete from t", kind: "destructive" } });
@@ -191,7 +214,40 @@ describe("run-statement", () => {
     });
   });
 
-  // SQL-10: the action's results are readable by anyone who can read the link's actions.
+  describe("at most once", () => {
+    /** A fresh worker on the same service-api: what a restart or another replica sees. */
+    const restarted = (api: ReturnType<typeof setup>) => createStatementHandler({ platform: api.platform, database: api.database, resolveConnection: async () => CONNECTION, log: () => {}, claimSettleMs: 0, reportRetryMs: [0, 0, 0] });
+
+    test("a statement that ran, set back to pending (its claim nulled or not): left alone with ACTION_ALREADY_RUN, as it is, committed once", async () => {
+      for (const rearm of [{}, { claim: null }]) {
+        const env = setup({ parameters: { sql: "delete from t", kind: "destructive" } });
+        expect((await env.handler(env.payload)).status).toBe("success");
+        const rearmed = { ...structuredClone(env.stored), status: "pending", results: { ...structuredClone(env.stored.results), ...rearm } };
+        Object.assign(env.stored, structuredClone(rearmed));
+        const reported = env.reports.length;
+        const again = await restarted(env)(env.payload);
+        expect(again).toMatchObject({ status: "ignored", message: expect.stringContaining("ACTION_ALREADY_RUN") });
+        expect(env.stored).toEqual(rearmed);
+        expect(env.reports).toHaveLength(reported);
+        expect(env.ran).toHaveLength(1);
+      }
+    });
+
+    test("a refused statement, set back to pending with a matching kind: left alone as it is, never run", async () => {
+      const env = setup({ parameters: { sql: "delete from t", kind: "write" } });
+      expect((await env.handler(env.payload)).status).toBe("failed");
+      expect(env.stored.results).toMatchObject({ error: { code: "KIND_MISMATCH" } });
+      const rearmed = { ...structuredClone(env.stored), status: "pending", parameters: { sql: "delete from t", kind: "destructive" } };
+      Object.assign(env.stored, structuredClone(rearmed));
+      expect(await restarted(env)(env.payload)).toMatchObject({ status: "ignored", message: expect.stringContaining("ACTION_ALREADY_RUN") });
+      expect(env.stored).toEqual(rearmed);
+      expect(env.reports).toHaveLength(1);
+      expect(env.ran).toEqual([]);
+      expect(env.asked).toEqual([]);
+    });
+  });
+
+  // The action's results are readable by anyone who can read the link's actions.
   describe("what the action keeps", () => {
     test("what the statement did, never the rows it returned", async () => {
       const answer = { columns: [{ name: "email", type: "text" }], rows: [["ana@example.com"]], row_count: 1, command: "INSERT", rows_affected: 1 };
@@ -209,8 +265,8 @@ describe("run-statement", () => {
         results: { error: { code: "QUERY_FAILED", message: "the database refused the statement: a data exception (a value of the wrong type or out of range) (SQLSTATE 22P02) (position 31)" } },
       });
       expect(JSON.stringify(reports)).not.toContain("4111");
-      // S16 (review 2026-12-02): the worker's log says what failed, never the database's words, which
-      // quoted a value of the statement (and the cluster's logs may be shipped elsewhere).
+      // The worker's log says what failed, never the database's words, which can quote a value of the
+      // statement (and the cluster's logs may be shipped elsewhere).
       expect(logged.join("\n")).toContain("run-statement act-1 failed: QUERY_FAILED (SQLSTATE 22P02) (position 31)");
       expect(logged.join("\n")).not.toContain("4111");
       expect(logged.join("\n")).not.toContain("s3cret");
@@ -250,6 +306,18 @@ describe("run-statement", () => {
       [new QueryError("canceling statement due to statement timeout (statements may run for 10000 ms)", 408, "QUERY_TIMEOUT"), "QUERY_TIMEOUT", "the statement ran past its time limit (statements may run for 10000 ms)"],
       [new QueryError("could not connect to the database: getaddrinfo ENOTFOUND db.internal", 424, "DATABASE_UNREACHABLE"), "DATABASE_UNREACHABLE", "the database could not be reached, or the connection to it was lost"],
       [new QueryError('function raised "customer 42 is ana@example.com"', 400, "QUERY_FAILED", undefined, "P0001"), "QUERY_FAILED", "the database refused the statement: an error raised by a function (SQLSTATE P0001)"],
+      [new QueryError("the query explorer does not run with a superuser role: use a link without admin access", 422, "ROLE_NOT_SUPPORTED"), "ROLE_NOT_SUPPORTED", "the query explorer does not run with a superuser role: use a link without admin access"],
+      [new QueryError("the link's database role could not be checked: permission denied", 424, "ROLE_CHECK_FAILED"), "ROLE_CHECK_FAILED", "the link's database role could not be checked"],
+      [
+        new QueryError("a row of the answer takes more than 4194304 bytes as the database sends it: the statement was stopped and rolled back, nothing was applied", 413, "RESULT_TOO_LARGE"),
+        "RESULT_TOO_LARGE",
+        "a row of the answer takes more than 4194304 bytes as the database sends it: the statement was stopped and rolled back, nothing was applied",
+      ],
+      [
+        new QueryError("the worker is running the most requests it runs at once (8) and none ended within 28000 ms: nothing ran, try again", 429, "WORKER_BUSY"),
+        "WORKER_BUSY",
+        "the worker is running the most requests it runs at once (8) and none ended within 28000 ms: nothing ran, try again",
+      ],
       [new Error("socket hang up at 10.0.0.7"), "WORKER", "the worker failed while running the statement"],
     ])("keeps a message the worker wrote for %s", async (fail, code, text) => {
       const { handler, payload, reports } = setup({ parameters: { sql: "delete from t", kind: "destructive" } }, { fail });

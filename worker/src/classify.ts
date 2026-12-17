@@ -33,7 +33,7 @@ const READ_VERBS = new Set(["SELECT", "WITH", "VALUES", "TABLE", "EXPLAIN", "SHO
 /** First words of statements that only add. */
 const WRITE_VERBS = new Set(["INSERT", "CREATE"]);
 /** Words that change or remove what exists, wherever they appear (`WITH x AS (DELETE …)`, `ON CONFLICT DO UPDATE`). */
-const DESTRUCTIVE_WORDS = new Set(["UPDATE", "DELETE", "DROP", "TRUNCATE", "ALTER", "GRANT", "REVOKE", "MERGE", "REPLACE"]);
+const DESTRUCTIVE_WORDS = new Set(["UPDATE", "DELETE", "DROP", "TRUNCATE", "ALTER", "GRANT", "REVOKE", "MERGE"]);
 /** What a CREATE may make and still only add: a function, trigger, rule or role can change everything after it. */
 const CREATE_OBJECTS = new Set(["TABLE", "INDEX", "VIEW", "SCHEMA", "SEQUENCE", "TYPE", "UNIQUE", "TEMP", "TEMPORARY", "UNLOGGED", "MATERIALIZED"]);
 /**
@@ -46,7 +46,7 @@ const SERVER_FUNCTIONS = new Set([
   "PG_CANCEL_BACKEND", "PG_TERMINATE_BACKEND", "PG_RELOAD_CONF", "PG_ROTATE_LOGFILE", "PG_LOG_BACKEND_MEMORY_CONTEXTS",
   "PG_PROMOTE", "PG_SWITCH_WAL", "PG_NOTIFY", "SET_CONFIG", "PG_STAT_FILE", "LOREAD", "LOWRITE",
   "PG_IMPORT_SYSTEM_COLLATIONS", "PG_STAT_STATEMENTS_RESET", "PG_START_BACKUP", "PG_STOP_BACKUP",
-  "QUERY_TO_XML", "QUERY_TO_XMLSCHEMA", "QUERY_TO_XML_AND_XMLSCHEMA", "CURSOR_TO_XML", "CURSOR_TO_XMLSCHEMA", "TS_STAT",
+  "QUERY_TO_XML", "QUERY_TO_XMLSCHEMA", "QUERY_TO_XML_AND_XMLSCHEMA", "CURSOR_TO_XML", "CURSOR_TO_XMLSCHEMA", "TS_STAT", "TS_REWRITE",
 ]);
 /** The families of SERVER_FUNCTIONS, by the start of their names (`pg_advisory_lock`, `dblink_exec`, `lo_import`, `pg_read_file`, ...). */
 const SERVER_FUNCTION_PREFIXES = [

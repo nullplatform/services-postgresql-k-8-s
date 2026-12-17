@@ -21,7 +21,7 @@
 import { randomUUID } from "node:crypto";
 import { classify } from "./classify";
 import type { ResolveConnection } from "./connection";
-import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError } from "./platform";
+import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError, REPORT_RETRY_MS } from "./platform";
 import { type Database, QueryError, redact } from "./postgres";
 import { logText } from "./logText";
 import { CommandError, SQL_MAX, isEphemeral } from "./protocol";
@@ -29,14 +29,14 @@ import { CommandError, SQL_MAX, isEphemeral } from "./protocol";
 export const STATEMENT_ACTION = "run-statement";
 export const STATEMENT_KINDS = ["write", "destructive"] as const;
 export type StatementKind = (typeof STATEMENT_KINDS)[number];
-/** Rows of a statement's answer (`RETURNING`) the worker reads to count them; none is kept. */
+/** Rows of a statement's answer (`RETURNING`) the worker reads whole; the rest are read and dropped, so the statement runs to its end. None is kept on the action. */
 export const STATEMENT_RESULT_ROWS = 50;
 /**
  * What the user who created the action must hold at the link's NRN. A statement commits on the
  * link's database, so it writes through the link (what the S3 browser asks `service:link:write`
  * for), and it can answer with rows (`RETURNING`), which is what run-query asks
  * `service:link:read` for. service-api checks neither: creating a link action needs only
- * `service:action:create` (main-service-api `routes/link.js`, POST /link/:linkId/action).
+ * `service:action:create` (`POST /link/{id}/action`).
  */
 export const STATEMENT_PERMISSIONS = ["service:link:read", "service:link:write"] as const;
 /** How long a claim is left to settle before it is read back; see claim(). */
@@ -45,9 +45,12 @@ export const CLAIM_SETTLE_MS = 1_000;
 const ID = /^[A-Za-z0-9-]{1,64}$/;
 const record = (x: unknown): Record<string, unknown> | undefined => (x && typeof x === "object" && !Array.isArray(x) ? (x as Record<string, unknown>) : undefined);
 
-/** Whether a payload is a run-statement link action: the specification's slug, an action id and a link. */
+/**
+ * Whether a payload is a run-statement link action: its specification's slug. Its action id and link
+ * are the handler's to check: a notification without them is answered `ignored`.
+ */
 export function isStatementPayload(payload: Record<string, unknown>): boolean {
-  return record(payload.specification)?.slug === STATEMENT_ACTION && typeof payload.id === "string" && record(payload.link)?.id !== undefined;
+  return record(payload.specification)?.slug === STATEMENT_ACTION;
 }
 
 export interface StatementOutcome {
@@ -69,7 +72,7 @@ interface Verified {
 
 /**
  * The action as service-api has it, bound to this link and to the run-statement specification of
- * the link's own specification, still `pending`, with a statement whose kind matches what it declares.
+ * the link's own specification, still `pending`, never run, with a statement whose kind matches what it declares.
  */
 async function verify(platform: Platform, linkId: string, actionId: string): Promise<Verified> {
   const action = await platform.getLinkAction(linkId, actionId);
@@ -81,6 +84,9 @@ async function verify(platform: Platform, linkId: string, actionId: string): Pro
   // A specification declared ephemeral is never run from a notification: the delivery is left alone.
   if (isEphemeral(specification)) throw new CommandError(`action ${actionId} is ephemeral: it runs only through its execute call`, 409, "ACTION_IS_EPHEMERAL");
   if (link.status !== "active" && link.status !== "updating") throw new CommandError(`link ${linkId} is not active (status ${link.status ?? "unknown"})`, 409, "LINK_NOT_READY");
+  // At most once: a run leaves its claim (or a refusal) in `results`, and service-api merges results
+  // key by key, so no PATCH removes them. A `pending` action with results was set back to pending.
+  if (record(action.results) && Object.keys(action.results!).length > 0) throw new CommandError(`action ${actionId} already ran`, 409, "ACTION_ALREADY_RUN");
 
   const parameters = action.parameters ?? {};
   const sql = parameters.sql;
@@ -94,7 +100,11 @@ async function verify(platform: Platform, linkId: string, actionId: string): Pro
   }
   // Nobody to ask the permissions for: refused, like a request with no user.
   if (typeof action.created_by !== "string" || !action.created_by) throw new CommandError(`action ${actionId} names no user who created it`, 403, "STATEMENT_ACCESS_DENIED");
-  return { link, sql, kind: kind as StatementKind, runAs: found.kind === "read" ? "read" : "write", createdBy: action.created_by };
+  // A statement that reads as a read runs in a read-only transaction, unless the action declares it
+  // destructive: a write the classifier does not see (`WITH … INSERT`, a function that writes) then
+  // runs under the destructive rules. Declared `write`, it stays read-only, and a write fails.
+  const runAs = kind === "destructive" || found.kind !== "read" ? "write" : "read";
+  return { link, sql, kind: kind as StatementKind, runAs, createdBy: action.created_by };
 }
 
 /**
@@ -189,6 +199,14 @@ function failure(error: unknown): { code: string; message: string } {
         return { code: error.code, message: "the text holds more than one statement" };
       case "DATABASE_UNREACHABLE":
         return { code: error.code, message: "the database could not be reached, or the connection to it was lost" };
+      case "ROLE_NOT_SUPPORTED":
+        return { code: error.code, message: "the query explorer does not run with a superuser role: use a link without admin access" };
+      case "ROLE_CHECK_FAILED":
+        return { code: error.code, message: "the link's database role could not be checked" };
+      // The worker's own words (postgres.ts), with nothing of the database in them.
+      case "RESULT_TOO_LARGE":
+      case "WORKER_BUSY":
+        return { code: error.code, message: error.message };
       default:
         return { code: error.code, message: "the statement failed" };
     }
@@ -211,22 +229,15 @@ export interface StatementOptions {
   reportRetryMs?: readonly number[];
 }
 
-/**
- * The waits before each new try of the final report. The statement has already committed (or
- * failed) by then, and the report is the only thing that tells the requester: one lost to a
- * passing error would leave the action in_progress forever.
- */
-const REPORT_RETRY_MS = [1_000, 3_000, 9_000];
-
 export function createStatementHandler({ platform, database, resolveConnection, log = (text: string) => console.error(text), claimSettleMs = CLAIM_SETTLE_MS, reportRetryMs = REPORT_RETRY_MS }: StatementOptions): StatementHandler {
   // In this process, an action id is taken before the first await: a second delivery while the
   // first is being checked finds it taken. Released when the action is left alone, kept once it ran.
   const claimed = new Set<string>();
   const settle = () => new Promise<void>((resolve) => setTimeout(resolve, claimSettleMs));
   return async (payload) => {
-    const actionId = String(payload.id);
-    const linkId = String(record(payload.link)!.id);
-    if (!ID.test(actionId) || !ID.test(linkId)) return { action_id: actionId, status: "ignored", message: "the action or link id is malformed" };
+    const actionId = typeof payload.id === "string" ? payload.id : "";
+    const linkId = String(record(payload.link)?.id ?? "");
+    if (!ID.test(actionId) || !ID.test(linkId)) return { action_id: actionId, status: "ignored", message: "the action or link id is missing or malformed" };
     if (claimed.has(actionId)) return { action_id: actionId, status: "ignored", message: `action ${actionId} was already taken by this worker` };
     claimed.add(actionId);
 

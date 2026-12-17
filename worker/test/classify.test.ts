@@ -4,6 +4,7 @@ import { classify, wordsOf } from "../src/classify";
 describe("classify", () => {
   test.each([
     ["select * from tasks", "read"],
+    ["select replace('a','a','b')", "read"],
     ["  (select 1)", "read"],
     ["with t as (select 1) select * from t", "read"],
     ["explain select * from tasks", "read"],
@@ -24,6 +25,7 @@ describe("classify", () => {
     ["with gone as (delete from tasks returning *) select * from gone", "destructive"],
     ["insert into tasks (id, title) values (1, 'a') on conflict (id) do update set title = 'b'", "destructive"],
     ["create or replace view v as select 1", "destructive"],
+    ["create or replace function f() returns int as $$ select 1 $$ language sql", "destructive"],
     ["create function f() returns int as $$ select 1 $$ language sql", "destructive"],
     ["create trigger t after insert on tasks for each row execute function f()", "destructive"],
     ["do $$ begin perform 1; end $$", "destructive"],
@@ -52,9 +54,8 @@ describe("classify", () => {
     expect(wordsOf("select a1, b$2 from t")).toEqual(["SELECT", "A1", "B$2", "FROM", "T"]);
   });
 
-  // SQL-3 and its siblings: PostgreSQL 16 ran each DELETE below (checked on a scratch database, with
-  // standard_conforming_strings on as the worker sets it). The earlier lexer missed the first five: it
-  // skipped characters past ASCII and ended a `--` comment only at a line feed.
+  // PostgreSQL 16 runs each DELETE below (with standard_conforming_strings on, as the worker sets it):
+  // the lexer has to read characters past ASCII and end a `--` comment at a carriage return too.
   test.each([
     ["dollar quote after a non-ASCII identifier character", "select 1 as tñ$x$; delete from tasks --$x$"],
     ["E-string after a non-ASCII identifier character", "select ñE'\\'; delete from tasks -- '"],
@@ -77,7 +78,7 @@ describe("classify", () => {
     expect(classify("select $ñ$ drop table tasks $ñ$, U&'d\\0065lete', E'a'\n'b'").kind).toBe("read");
   });
 
-  // S1 (review 2026-12-02): READ ONLY let `select pg_terminate_backend(pid)` close the application's
+  // A read-only transaction still lets `select pg_terminate_backend(pid)` close the application's
   // connections, since the worker connects as the link's user and a role may end its own backends.
   test.each([
     ["select pg_terminate_backend(pid) from pg_stat_activity where usename = current_user", "pg_terminate_backend()"],
@@ -92,7 +93,7 @@ describe("classify", () => {
     ["select pg_try_advisory_xact_lock(42)", "pg_try_advisory_xact_lock()"],
     ["select set_config('statement_timeout', '0', false)", "set_config()"],
     ["select pg_notify('jobs', 'run')", "pg_notify()"],
-    ["select * from dblink('host=evil', 'select 1') as t(x int)", "dblink()"],
+    ["select * from dblink('host=other', 'select 1') as t(x int)", "dblink()"],
     ["select lo_import('/etc/passwd')", "lo_import()"],
     ["select pg_read_file('postgresql.conf')", "pg_read_file()"],
     ["select pg_ls_dir('.')", "pg_ls_dir()"],
@@ -101,15 +102,16 @@ describe("classify", () => {
     // SQL given as a string runs where the lexer cannot see it.
     ["select query_to_xml('select pg_terminate_backend(1)', true, true, '')", "query_to_xml()"],
     ["select * from ts_stat('select to_tsvector(body) from notes')", "ts_stat()"],
+    ["select ts_rewrite('a & b'::tsquery, 'select target, substitute from aliases')", "ts_rewrite()"],
   ])("a call that acts on the server or other sessions is destructive: %s", (sql, reason) => {
     expect(classify(sql)).toMatchObject({ kind: "destructive", reasons: expect.arrayContaining([reason]) });
   });
 
   test("a server function's name that is not called stays a read", () => {
-    expect(classify("select pg_terminate_backend from audit_log").kind).toBe("read");
+    expect(classify("select pg_terminate_backend from events").kind).toBe("read");
     expect(classify("select 'pg_terminate_backend(1)' as text").kind).toBe("read");
     expect(classify("select lo_status, pg_read_count from jobs where dblink = 'x'").kind).toBe("read");
-    expect(classify('select "pg_terminate_backend" from audit_log').kind).toBe("read");
+    expect(classify('select "pg_terminate_backend" from events').kind).toBe("read");
     expect(classify("select now(), count(*), current_setting('search_path') from tasks").kind).toBe("read");
   });
 

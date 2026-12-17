@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The POC's local database: starts the `np-query-poc-postgres` container when it is not there,
+# The worker's local database: starts the `sql-browser-postgres` container when it is not there,
 # applies dev/seed.sql and writes dev/.env (mode 600) with the two URLs the worker and its tests
 # use. Passwords are generated here, kept only in dev/.env, and never printed.
 #
@@ -7,7 +7,7 @@
 #   SQL_BROWSER_DEV_PORT=55441 dev/setup.sh
 set -euo pipefail
 
-name=np-query-poc-postgres
+name=sql-browser-postgres
 port="${SQL_BROWSER_DEV_PORT:-55440}"
 here="$(cd "$(dirname "$0")" && pwd)"
 env_file="$here/.env"
@@ -47,7 +47,7 @@ RO_PASSWORD="$ro_password" docker exec -i -e RO_PASSWORD "$name" psql -q -U post
 
 umask 077
 cat > "$env_file" <<EOF
-# Written by dev/setup.sh: throwaway credentials of the local POC database. Never commit.
+# Written by dev/setup.sh: throwaway credentials of the local database. Never commit.
 # The read-only role the dev resolver connects as.
 SQL_BROWSER_DEV_DATABASE_URL=postgresql://browser_ro:${ro_password}@127.0.0.1:${port}/shop
 # The superuser: only the tests use it, to prove the read-only transaction (not the role) stops a write.

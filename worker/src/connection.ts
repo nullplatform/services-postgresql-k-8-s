@@ -3,7 +3,7 @@
  * `resolveConnection(link)`. Two resolvers exist:
  *
  * - `postgres-db` (SQL_BROWSER_RESOLVER=postgres-db): links of the in-cluster PostgreSQL service
- *   (services-postgresql-k-8-s). The link holds its own database user; the service holds where
+ *   (specification `postgres-db` or `np-postgres-db`). The link holds its own database user; the service holds where
  *   the database is.
  * - the development one (SQL_BROWSER_DEV_DATABASE_URL), which ignores the link and answers with
  *   that one database.
@@ -77,8 +77,14 @@ export function createDevResolver(databaseUrl: string): ResolveConnection {
 }
 
 export const RESOLVER = "SQL_BROWSER_RESOLVER";
-/** The service specification whose links the `postgres-db` resolver opens. */
-export const POSTGRES_DB_SPECIFICATION = "postgres-db";
+/** The resolver for links of the in-cluster PostgreSQL service. */
+export const POSTGRES_DB_RESOLVER = "postgres-db";
+/**
+ * The service specifications whose links the `postgres-db` resolver opens: the copies an organization
+ * registered from this repository (`postgres-db`) and the published package, whose specification slug
+ * is the package slug `np-postgres-db`.
+ */
+export const POSTGRES_DB_SPECIFICATIONS: readonly string[] = ["postgres-db", "np-postgres-db"];
 
 /** What a resolver reads from nullplatform. */
 export type ResolverPlatform = Pick<Platform, "getLink" | "getService" | "getSpecification">;
@@ -101,8 +107,8 @@ export function createPostgresDbResolver(platform: ResolverPlatform): ResolveCon
     if (link.service_id === undefined || link.service_id === null) throw new CommandError(`link ${linkId} names no service`, 409, "LINK_NOT_READY");
     const service = await platform.getService(String(link.service_id));
     const specification = service.specification_id ? await platform.getSpecification(service.specification_id) : undefined;
-    if (specification?.slug !== POSTGRES_DB_SPECIFICATION) {
-      throw new CommandError(`link ${linkId} belongs to a ${specification?.slug ?? "unknown"} service; this worker opens ${POSTGRES_DB_SPECIFICATION} databases`, 422, "SERVICE_NOT_SUPPORTED");
+    if (!POSTGRES_DB_SPECIFICATIONS.includes(String(specification?.slug ?? ""))) {
+      throw new CommandError(`link ${linkId} belongs to a ${specification?.slug ?? "unknown"} service; this worker opens ${POSTGRES_DB_SPECIFICATIONS.join(" or ")} databases`, 422, "SERVICE_NOT_SUPPORTED");
     }
     const { hostname, port, dbname } = service.attributes ?? {};
     const host = text(hostname);
@@ -122,18 +128,17 @@ export function createPostgresDbResolver(platform: ResolverPlatform): ResolveCon
 }
 
 /**
- * The resolver the worker's environment configures, and its name for the startup log. Exactly one
- * of SQL_BROWSER_RESOLVER and SQL_BROWSER_DEV_DATABASE_URL must be set; with neither, or both, the
- * worker refuses to start.
+ * The resolver the worker's environment configures, and its name for the startup log. At most one
+ * of SQL_BROWSER_RESOLVER and SQL_BROWSER_DEV_DATABASE_URL may be set: with both, or a value this
+ * worker cannot use, it refuses to start. With neither there is no resolver (undefined): the worker
+ * does not run the query explorer and leaves its actions alone.
  */
-export function configuredResolver(env: Record<string, string | undefined>, platform: ResolverPlatform): { name: string; resolve: ResolveConnection } {
+export function configuredResolver(env: Record<string, string | undefined>, platform: ResolverPlatform): { name: string; resolve: ResolveConnection } | undefined {
   const devUrl = env[DEV_DATABASE_URL];
   const named = env[RESOLVER];
   if (devUrl && named) throw new ConnectionConfigError(`${RESOLVER} and ${DEV_DATABASE_URL} are both set: this worker takes one of them`);
   if (devUrl) return { name: "dev", resolve: createDevResolver(devUrl) };
-  if (named === POSTGRES_DB_SPECIFICATION) return { name: named, resolve: createPostgresDbResolver(platform) };
-  if (named) throw new ConnectionConfigError(`${RESOLVER}=${named} is not a resolver this worker has (it has ${POSTGRES_DB_SPECIFICATION})`);
-  throw new ConnectionConfigError(
-    `no connection resolver is configured: this worker cannot tell which database a link opens. Set ${RESOLVER}=${POSTGRES_DB_SPECIFICATION} (the connection is read from the link and its service), or ${DEV_DATABASE_URL} (development only: every link then opens that one database).`,
-  );
+  if (named === POSTGRES_DB_RESOLVER) return { name: named, resolve: createPostgresDbResolver(platform) };
+  if (named) throw new ConnectionConfigError(`${RESOLVER}=${named} is not a resolver this worker has (it has ${POSTGRES_DB_RESOLVER})`);
+  return undefined;
 }

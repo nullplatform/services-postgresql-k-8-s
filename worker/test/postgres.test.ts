@@ -1,14 +1,28 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import net from "node:net";
 import pg from "pg";
 import { builtinTypeName } from "../src/cells";
-import { DEFAULT_RESULT_MAX_BYTES, DEFAULT_STATEMENT_TIMEOUT_MS, DESCRIBE_MAX_COLUMNS, DESCRIBE_MAX_TABLES, QueryError, createPostgres } from "../src/postgres";
+import {
+  DEFAULT_MAX_CONCURRENT,
+  DEFAULT_RESULT_MAX_BYTES,
+  DEFAULT_ROW_MAX_BYTES,
+  DEFAULT_STATEMENT_TIMEOUT_MS,
+  DESCRIBE_MAX_COLUMNS,
+  DESCRIBE_MAX_TABLES,
+  QueryError,
+  type RoleCheckClient,
+  checkRole,
+  createPostgres,
+} from "../src/postgres";
 import { asAdmin, db, integration } from "./database";
 
-// Against the POC's own database (dev/setup.sh): `shop`, seeded by dev/seed.sql. `db.readOnly` is
-// the role the browser connects as; `db.admin` is the superuser, used where the point is that the
-// read-only TRANSACTION refuses a write the ROLE would be allowed to make.
+// Against the local database (dev/setup.sh): `shop`, seeded by dev/seed.sql. `db.readOnly` is
+// the role the browser connects as; `db.admin` is the superuser, used through `asSuperuser` where
+// the point is that the read-only TRANSACTION refuses a write the ROLE would be allowed to make.
 
 const postgres = createPostgres();
+/** The worker refuses a superuser role (checkRole); this one lets it run, for the tests above. */
+const asSuperuser = createPostgres({ allowSuperuser: true });
 
 const failure = async (work: Promise<unknown>): Promise<QueryError> => {
   try {
@@ -28,6 +42,38 @@ const snapshot = async () => {
   return { customers: Number(customers), orders: Number(orders), tables: Number(tables) };
 };
 const SEEDED = { customers: 60, orders: 200, tables: 6 };
+
+/** The connections the worker holds open on the database right now. */
+const openConnections = async () => (await asAdmin<[number]>("SELECT count(*)::int4 FROM pg_stat_activity WHERE application_name = 'np-sql-browser'"))[0]![0];
+
+/**
+ * A TCP proxy in front of the database that counts the bytes it reads from the database for the
+ * worker: how a test sees how much the worker let in before it closed the connection. It reads
+ * only as fast as the worker does, so the count is what the worker received plus what the two
+ * sockets' kernel buffers held.
+ */
+async function countingProxy() {
+  let passed = 0;
+  const server = net.createServer((worker) => {
+    const database = net.connect(db.readOnly.port, db.readOnly.host);
+    const close = () => {
+      worker.destroy();
+      database.destroy();
+    };
+    for (const socket of [worker, database]) socket.on("close", close).on("error", close);
+    database.on("data", (chunk: Buffer) => {
+      passed += chunk.length;
+    });
+    worker.pipe(database);
+    database.pipe(worker);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    connection: { ...db.readOnly, host: "127.0.0.1", port: (server.address() as net.AddressInfo).port },
+    passed: () => passed,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
 
 integration("describe-database", () => {
   test("the user schemas, their tables and views, and every column in order", async () => {
@@ -60,7 +106,7 @@ integration("describe-database", () => {
   });
 
   test("no system schema is listed, for the superuser either", async () => {
-    const described = await postgres.describe(db.admin);
+    const described = await asSuperuser.describe(db.admin);
     expect(described.schemas.map((schema) => schema.name)).toEqual(["analytics", "public"]);
   });
 
@@ -284,11 +330,133 @@ integration("run-query: the row limit and the size cap", () => {
   });
 });
 
+integration("the bytes of a row, counted as they arrive", () => {
+  const TOO_LARGE = { status: 413, code: "RESULT_TOO_LARGE", message: `a row of the answer takes more than ${DEFAULT_ROW_MAX_BYTES} bytes as the database sends it: select fewer or shorter columns` };
+
+  test("a row past rowMaxBytes (4 MiB by default) is RESULT_TOO_LARGE, and the worker stops receiving near that size", async () => {
+    expect(DEFAULT_ROW_MAX_BYTES).toBe(4_194_304);
+    // One cell of 100 MB, cut by the count on the socket long before the driver has it whole.
+    for (const [rowMaxBytes, expected] of [[DEFAULT_ROW_MAX_BYTES, TOO_LARGE], [1_048_576, { code: "RESULT_TOO_LARGE" }]] as const) {
+      const proxy = await countingProxy();
+      try {
+        expect(await failure(createPostgres({ rowMaxBytes }).query(proxy.connection, "SELECT repeat('x', 100000000)", 10))).toMatchObject(expected);
+        // What the worker took in, plus what the kernel buffers between the proxy and it held: far from the 100 MB sent whole.
+        expect(proxy.passed()).toBeGreaterThan(rowMaxBytes);
+        expect(proxy.passed()).toBeLessThan(rowMaxBytes + 2_097_152);
+      } finally {
+        await proxy.close();
+      }
+    }
+  });
+
+  test("rows are counted one at a time: many rows longer than the answer keeps pass, cut; only one row past the cap is refused", async () => {
+    // 200 rows of 60000 hex characters: 12 MB on the wire, each cell cut to 2000 characters in the answer.
+    const sql = "SELECT decode(repeat('ab', 30000), 'hex') FROM generate_series(1, 200)";
+    const result = await postgres.query(db.readOnly, sql, 1000);
+    expect(result).toMatchObject({ row_count: 200, truncated: false, command: "SELECT" });
+    expect(result.cut_cells).toHaveLength(200);
+    expect(await failure(createPostgres({ rowMaxBytes: 50_000 }).query(db.readOnly, sql, 1000))).toMatchObject({ status: 413, code: "RESULT_TOO_LARGE" });
+  });
+
+  test("a connection dropped at the cap is closed like any other", async () => {
+    await failure(createPostgres({ rowMaxBytes: 1_048_576 }).query(db.readOnly, "SELECT repeat('x', 5000000)", 10));
+    let open = -1;
+    for (let attempt = 0; attempt < 40 && open !== 0; attempt++) {
+      open = await openConnections();
+      if (open !== 0) await Bun.sleep(50);
+    }
+    expect(open).toBe(0);
+  });
+});
+
+integration("run-statement: a write runs to its end", () => {
+  // As the superuser with the role check off (`asSuperuser`): a schema of its own, with a table and
+  // a function that adds a row to it per call. Dropped at the end, so the other suites never see it.
+  beforeAll(async () => {
+    await asAdmin("DROP SCHEMA IF EXISTS explorer_writes CASCADE");
+    await asAdmin("CREATE SCHEMA explorer_writes");
+    await asAdmin("CREATE TABLE explorer_writes.marks (i int)");
+    await asAdmin("CREATE FUNCTION explorer_writes.mark(i int) RETURNS int LANGUAGE sql AS 'INSERT INTO explorer_writes.marks VALUES (i) RETURNING i'");
+  });
+  afterAll(() => asAdmin("DROP SCHEMA explorer_writes CASCADE"));
+  beforeEach(() => asAdmin("TRUNCATE explorer_writes.marks"));
+  const marks = async () => (await asAdmin<[number]>("SELECT count(*)::int4 FROM explorer_writes.marks"))[0]![0];
+
+  test("a SELECT that writes on every row runs on all of them, not only on the rows it answers with", async () => {
+    // The statement action keeps 50 rows: a read would stop at 51, and a write committed there would leave 149 rows undone.
+    const result = await asSuperuser.query(db.admin, "SELECT explorer_writes.mark(i) FROM generate_series(1, 200) AS i", 50, "write");
+    expect(result).toMatchObject({ row_count: 50, truncated: true, command: "SELECT", rows_affected: 200 });
+    expect(await marks()).toBe(200);
+  });
+
+  test("the count is the whole statement's, across fetches: INSERT … RETURNING and a data-modifying CTE", async () => {
+    for (const fetchRows of [100, 7]) {
+      const writer = createPostgres({ allowSuperuser: true, fetchRows });
+      expect(await writer.query(db.admin, "INSERT INTO explorer_writes.marks SELECT i FROM generate_series(1, 200) AS i RETURNING i", 50, "write")).toMatchObject({ row_count: 50, truncated: true, command: "INSERT", rows_affected: 200 });
+      expect(await writer.query(db.admin, "WITH added AS (INSERT INTO explorer_writes.marks SELECT i FROM generate_series(1, 120) AS i RETURNING i) SELECT i FROM added", 50, "write")).toMatchObject({ truncated: true, command: "SELECT", rows_affected: 120 });
+    }
+    expect(await marks()).toBe(2 * 320);
+  });
+
+  test("a statement that fails past the rows it answers with commits nothing", async () => {
+    // Row 150 divides by zero: after the answer's 50 rows, while the rest is read.
+    const error = await failure(asSuperuser.query(db.admin, "SELECT explorer_writes.mark(i), 1 / (150 - i) FROM generate_series(1, 200) AS i", 50, "write"));
+    expect(error).toMatchObject({ code: "QUERY_FAILED", sqlstate: "22012" });
+    expect(await marks()).toBe(0);
+  });
+
+  test("a row past rowMaxBytes while the rest is read rolls the whole statement back, and says so", async () => {
+    const capped = createPostgres({ allowSuperuser: true, rowMaxBytes: 1_048_576 });
+    const error = await failure(capped.query(db.admin, "SELECT explorer_writes.mark(i), CASE WHEN i = 150 THEN repeat('x', 2000000) END FROM generate_series(1, 200) AS i", 50, "write"));
+    expect(error).toMatchObject({ status: 413, code: "RESULT_TOO_LARGE", message: "a row of the answer takes more than 1048576 bytes as the database sends it: the statement was stopped and rolled back, nothing was applied" });
+    expect(await marks()).toBe(0);
+  });
+
+  test("100000 small rows are read to the end without reaching rowMaxBytes: each row is counted on its own", async () => {
+    // About 1.6 MB of rows on the wire, 25 times this cap.
+    const capped = createPostgres({ allowSuperuser: true, rowMaxBytes: 65_536 });
+    expect(await capped.query(db.admin, "SELECT explorer_writes.mark(i) FROM generate_series(1, 100000) AS i", 50, "write")).toMatchObject({ row_count: 50, truncated: true, command: "SELECT", rows_affected: 100000 });
+    expect(await marks()).toBe(100000);
+  });
+});
+
+integration("turns on the database", () => {
+  test(`at most maxConcurrent requests (${DEFAULT_MAX_CONCURRENT} by default) hold a connection; the next waits its turn, and one with no turn within the deadline is WORKER_BUSY`, async () => {
+    expect(DEFAULT_MAX_CONCURRENT).toBe(8);
+    const one = createPostgres({ maxConcurrent: 1, deadlineMs: 1000 });
+    const started = Date.now();
+    const first = one.query(db.readOnly, "SELECT pg_sleep(0.6)", 10);
+    // Waits for the first (0.6 s, within its 1 s), then runs.
+    const second = one.query(db.readOnly, "SELECT 2 FROM pg_sleep(0.6)", 10);
+    // Waits behind both: no turn within 1 s.
+    const third = failure(one.query(db.readOnly, "SELECT 3", 10));
+    await Bun.sleep(300);
+    expect(await openConnections()).toBe(1);
+    expect(await third).toMatchObject({ status: 429, code: "WORKER_BUSY", message: "the worker is running the most requests it runs at once (1) and none ended within 1000 ms: nothing ran, try again" });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1000);
+    await first;
+    expect((await second).rows).toEqual([[2]]);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1200);
+  });
+
+  test("a turn comes back however its request ended", async () => {
+    const one = createPostgres({ maxConcurrent: 1, deadlineMs: 300, rowMaxBytes: 1_048_576, warn: () => {} });
+    // Each next request finds the turn free within its 300 ms only if the one before gave it back.
+    expect(await failure(one.query(db.readOnly, "SELECT pg_sleep(2)", 10))).toMatchObject({ code: "DATABASE_UNREACHABLE" });
+    expect(await failure(one.query(db.readOnly, "SELECT repeat('x', 5000000)", 10))).toMatchObject({ code: "RESULT_TOO_LARGE" });
+    expect(await failure(one.query(db.readOnly, "SELECT * FROM nope", 10))).toMatchObject({ code: "QUERY_FAILED" });
+    expect(await failure(one.query({ ...db.readOnly, port: 1 }, "SELECT 1", 10))).toMatchObject({ code: "DATABASE_UNREACHABLE" });
+    expect(await failure(one.query(db.admin, "SELECT 1", 10))).toMatchObject({ code: "ROLE_NOT_SUPPORTED" });
+    expect((await one.query(db.readOnly, "SELECT 1", 10)).rows).toEqual([[1]]);
+    expect((await one.describe(db.readOnly)).engine).toBe("postgresql");
+  });
+});
+
 integration("run-query: read-only, by the database", () => {
   // As the superuser: nothing but the transaction stands in the way of these.
   // READ_ONLY: the statement would write. SEVERAL_STATEMENTS: the text holds more than one. Anything else the database refuses is QUERY_FAILED.
   const refused = async (sql: string, message: RegExp | string, code = "READ_ONLY") => {
-    const error = await failure(postgres.query(db.admin, sql, 200));
+    const error = await failure(asSuperuser.query(db.admin, sql, 200));
     expect({ sql, status: error.status, code: error.code }).toEqual({ sql, status: 400, code });
     if (typeof message === "string") expect(error.message).toBe(message);
     else expect(error.message).toMatch(message);
@@ -296,7 +464,7 @@ integration("run-query: read-only, by the database", () => {
   };
 
   test("the statement runs in a read-only transaction", async () => {
-    expect((await postgres.query(db.admin, "SELECT current_setting('transaction_read_only'), current_setting('statement_timeout'), current_setting('bytea_output'), current_setting('standard_conforming_strings'), current_user::text", 10)).rows).toEqual([["on", "10s", "hex", "on", "postgres"]]);
+    expect((await asSuperuser.query(db.admin, "SELECT current_setting('transaction_read_only'), current_setting('statement_timeout'), current_setting('bytea_output'), current_setting('standard_conforming_strings'), current_user::text", 10)).rows).toEqual([["on", "10s", "hex", "on", "postgres"]]);
     expect(DEFAULT_STATEMENT_TIMEOUT_MS).toBe(10_000);
   });
 
@@ -346,10 +514,10 @@ integration("run-query: read-only, by the database", () => {
 
   test("a lone COMMIT, ROLLBACK or SET TRANSACTION READ WRITE ends the request with nothing to follow it", async () => {
     // Each is the request's only statement: the transaction it frees or opens for writing is closed with the connection.
-    expect(await postgres.query(db.admin, "COMMIT", 200)).toMatchObject({ command: "COMMIT", rows: [] });
-    expect(await postgres.query(db.admin, "ROLLBACK", 200)).toMatchObject({ command: "ROLLBACK", rows: [] });
-    expect(await postgres.query(db.admin, "SET TRANSACTION READ WRITE", 200)).toMatchObject({ command: "SET", rows: [] });
-    expect(await postgres.query(db.admin, "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE", 200)).toMatchObject({ command: "SET" });
+    expect(await asSuperuser.query(db.admin, "COMMIT", 200)).toMatchObject({ command: "COMMIT", rows: [] });
+    expect(await asSuperuser.query(db.admin, "ROLLBACK", 200)).toMatchObject({ command: "ROLLBACK", rows: [] });
+    expect(await asSuperuser.query(db.admin, "SET TRANSACTION READ WRITE", 200)).toMatchObject({ command: "SET", rows: [] });
+    expect(await asSuperuser.query(db.admin, "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE", 200)).toMatchObject({ command: "SET" });
     expect(await snapshot()).toEqual(SEEDED);
     // The next request is a new connection in a new read-only transaction.
     await refused("CREATE TABLE escaped (i integer)", "cannot execute CREATE TABLE in a read-only transaction");
@@ -535,6 +703,50 @@ integration("run-query: connections", () => {
   test("the timeout must be a positive integer: it is written into the transaction's opening", () => {
     for (const statementTimeoutMs of [0, -1, 1.5, Number.NaN, Number("10s")]) expect(() => createPostgres({ statementTimeoutMs })).toThrow(/statementTimeoutMs must be a positive integer/);
     expect(() => createPostgres({ connectTimeoutMs: Number.NaN })).toThrow(/connectTimeoutMs must be a positive integer/);
+    expect(() => createPostgres({ rowMaxBytes: 0 })).toThrow(/rowMaxBytes must be a positive integer/);
+    expect(() => createPostgres({ maxConcurrent: Number("eight") })).toThrow(/maxConcurrent must be a positive integer/);
+  });
+});
+
+integration("the link's role", () => {
+  test("a superuser role is refused before anything runs, for a description, a read and a write", async () => {
+    for (const request of [() => postgres.describe(db.admin), () => postgres.query(db.admin, "SELECT 1", 10), () => postgres.query(db.admin, "DELETE FROM order_items", 10, "write")]) {
+      expect(await failure(request())).toMatchObject({ status: 422, code: "ROLE_NOT_SUPPORTED", message: "the query explorer does not run with a superuser role: use a link without admin access" });
+    }
+    expect(await snapshot()).toEqual(SEEDED);
+  });
+
+  test("a role that is a member of a superuser role is refused too", async () => {
+    const password = "member-password-0001";
+    await asAdmin("DROP ROLE IF EXISTS explorer_member");
+    await asAdmin("DROP ROLE IF EXISTS explorer_admins");
+    await asAdmin("CREATE ROLE explorer_admins NOLOGIN SUPERUSER");
+    await asAdmin(`CREATE ROLE explorer_member LOGIN PASSWORD '${password}' IN ROLE explorer_admins`);
+    try {
+      expect(await failure(postgres.query({ ...db.readOnly, user: "explorer_member", password }, "SELECT 1", 10))).toMatchObject({ code: "ROLE_NOT_SUPPORTED" });
+    } finally {
+      await asAdmin("DROP ROLE explorer_member");
+      await asAdmin("DROP ROLE explorer_admins");
+    }
+  });
+
+  test("the browser's own role runs", async () => {
+    expect((await postgres.query(db.readOnly, "SELECT 1", 10)).rows).toEqual([[1]]);
+  });
+});
+
+describe("postgres: the role check, against a fake connection", () => {
+  const answering = (rows: unknown[][]): RoleCheckClient => ({ query: async () => ({ rows }) });
+
+  test("a role flagged superuser is ROLE_NOT_SUPPORTED; any other role passes", async () => {
+    expect(await failure(checkRole(answering([["t"]])))).toMatchObject({ status: 422, code: "ROLE_NOT_SUPPORTED" });
+    expect(await checkRole(answering([["f"]]))).toBeUndefined();
+  });
+
+  test("an answer that is not t or f, or a check the database refuses, is ROLE_CHECK_FAILED", async () => {
+    for (const rows of [[], [[null]], [["yes"]]]) expect(await failure(checkRole(answering(rows)))).toMatchObject({ status: 424, code: "ROLE_CHECK_FAILED" });
+    const refused = Object.assign(new pg.DatabaseError("permission denied for view pg_roles", 0, "error"), { code: "42501" });
+    expect(await failure(checkRole({ query: async () => Promise.reject(refused) }))).toMatchObject({ status: 424, code: "ROLE_CHECK_FAILED" });
   });
 });
 

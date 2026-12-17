@@ -40,19 +40,15 @@ export interface LinkAction {
   specification_id?: string;
   parameters?: Record<string, unknown> | null;
   results?: Record<string, unknown> | null;
-  /**
-   * The user who created the action: service-api records the creating token's user, but a create
-   * body that carries `created_by` replaces it (ActionController.create spreads the body after it).
-   */
+  /** The user whose token created the action. */
   created_by?: string | null;
   /** When the action last changed (ISO 8601): for an ephemeral one, when the execute call moved it to `in_progress`. */
   updated_at?: string;
 }
 
 /**
- * What a worker reports on a link action (`PATCH /link/{id}/action/{id}`); `results` is merged into
- * what is stored (lodash `merge`, main-service-api ActionInstanceService.update), so a key once set is
- * never removed by a later report.
+ * What a worker reports on a link action (`PATCH /link/{id}/action/{id}`); `results` is merged deep into
+ * what is stored, so a key once set is never removed by a later report.
  */
 export interface LinkActionReport {
   status?: "in_progress" | "success" | "failed";
@@ -95,6 +91,13 @@ interface Options {
 }
 
 export const DEFAULT_LINK_SECRETS_QUERY = "include_secret_attributes=true";
+
+/**
+ * The waits before each new try of a run's last calls to service-api (reading the action back,
+ * reporting on it). By then the statement has run, and those calls are the only thing that tells the
+ * requester: one lost to a passing error would leave the action in_progress.
+ */
+export const REPORT_RETRY_MS: readonly number[] = [1_000, 3_000, 9_000];
 
 export function createPlatform({ apiUrl = "https://api.nullplatform.com", apiKey, linkSecretsQuery = DEFAULT_LINK_SECRETS_QUERY, fetchImpl = fetch, cacheTtlMs = 60_000, specificationTtlMs = 3_600_000, now = Date.now }: Options): Platform {
   const base = apiUrl.replace(/\/$/, "");
