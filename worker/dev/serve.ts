@@ -48,6 +48,7 @@ import { type Spawn, startPluginProcess } from "@nullplatform/plugin/testing";
 import { randomUUID } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { parametersDigest, replyKeyDigest } from "../src/digest";
+import { ephemeralTimeoutMs } from "../src/protocol";
 import { join } from "node:path";
 import { actionsDir, DEV_DATABASE_URL, devDatabaseUrl, root } from "./database-url";
 
@@ -360,7 +361,8 @@ async function executeAction(worker: Awaited<ReturnType<typeof startPluginProces
   // and its reply key is the one bound to the action.
   Object.assign(action, { status: "in_progress", results: { reply_key_sha256: replyKeyDigest(replyKey) }, updated_at: started.toISOString() });
   const end = (status: "success" | "failed") => Object.assign(action, { status, updated_at: new Date().toISOString() });
-  const timeoutMs = spec.annotations?.timeout_ms ?? 20000;
+  // As service-api: the specification's timeout_ms, or its default when it names none.
+  const timeoutMs = ephemeralTimeoutMs(spec);
   const delivery = {
     notification: {
       action: "service:action:execute",

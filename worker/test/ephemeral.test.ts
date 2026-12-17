@@ -2,13 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import type { DatabaseConnection } from "../src/connection";
 import { parametersDigest, replyKeyDigest } from "../src/digest";
-import { CLOCK_SKEW_MS, EXECUTE_ACTION, type EphemeralAnswer, WIRE_CODE, createEphemeralReadHandler, isEphemeralPayload } from "../src/ephemeral";
+import { ANSWER_MARGIN_MS, CLOCK_SKEW_MS, EXECUTE_ACTION, type EphemeralAnswer, WIRE_CODE, createEphemeralReadHandler, isEphemeralPayload } from "../src/ephemeral";
 import { type Link, type LinkAction, type Platform, PlatformError, type Specification } from "../src/platform";
-import { type Database, type DatabaseDescription, QueryError, type QueryResult, type TransactionMode } from "../src/postgres";
-import { EPHEMERAL_TIMEOUT_MAX_MS } from "../src/protocol";
+import { type Database, type DatabaseDescription, QueryError, type QueryResult, type TransactionMode, createPostgres } from "../src/postgres";
+import { EPHEMERAL_TIMEOUT_DEFAULT_MS } from "../src/protocol";
 import { createReadActionHandler } from "../src/readAction";
 import { type SealedPayload, createReplyKey, openSealed } from "../src/seal";
 import { createStatementHandler } from "../src/statement";
+import { standIn } from "./standIn";
 
 // The reads as ephemeral link actions (ephemeral.ts): service-api moves the action to in_progress, binds
 // the execute call's reply key to it (results.reply_key_sha256), and delivers its identifiers and that
@@ -49,6 +50,14 @@ interface Options {
   /** A service-api read that fails: `action`, `link` or `specifications`. */
   failing?: string;
   sealMaxBytes?: number;
+  /** A database in place of the fake one (which answers at once). */
+  database?: Database;
+  /** The link's connection, as resolved. */
+  connection?: DatabaseConnection;
+  /** Runs while the connection is resolved, before the database step. */
+  resolving?: () => void;
+  /** The worker's clock, NOW when not set. */
+  now?: () => number;
 }
 
 function setup(slug: Slug = "run-query", options: Options = {}) {
@@ -76,21 +85,30 @@ function setup(slug: Slug = "run-query", options: Options = {}) {
     updateLinkAction: async (...args: unknown[]) => void patches.push(args),
   } as unknown as Platform;
   const ran: Array<{ sql?: string; limit?: number; mode?: TransactionMode }> = [];
-  const database: Database = {
-    async describe() {
+  /** The time left each request was given (RequestOptions.timeLeftMs). */
+  const timeLeft: Array<number | undefined> = [];
+  const fake: Database = {
+    async describe(_connection, requestOptions) {
       ran.push({});
+      timeLeft.push(requestOptions?.timeLeftMs);
       if (options.fail) throw options.fail;
       return DESCRIPTION;
     },
-    async query(_connection, sql, limit, mode) {
+    async query(_connection, sql, limit, mode, requestOptions) {
       ran.push({ sql, limit, mode });
+      timeLeft.push(requestOptions?.timeLeftMs);
       if (options.fail) throw options.fail;
       return ANSWER;
     },
   };
+  const database = options.database ?? fake;
+  const resolveConnection = async () => {
+    options.resolving?.();
+    return options.connection ?? CONNECTION;
+  };
   const logged: string[] = [];
-  const deps = { platform, database, resolveConnection: async () => CONNECTION, log: (text: string) => void logged.push(text), ...(options.sealMaxBytes ? { sealMaxBytes: options.sealMaxBytes } : {}) };
-  const handler = createEphemeralReadHandler({ ...deps, now: () => NOW });
+  const deps = { platform, database, resolveConnection, log: (text: string) => void logged.push(text), ...(options.sealMaxBytes ? { sealMaxBytes: options.sealMaxBytes } : {}) };
+  const handler = createEphemeralReadHandler({ ...deps, now: options.now ?? (() => NOW) });
   const durable = createReadActionHandler(deps);
   const statement = createStatementHandler({ ...deps, claimSettleMs: 0, reportRetryMs: [0, 0, 0] });
   // What service-api sends: identifiers and the execute call's reply key, never the parameters.
@@ -109,8 +127,9 @@ function setup(slug: Slug = "run-query", options: Options = {}) {
     ...options.notification,
   };
   const open = (answer: EphemeralAnswer, privateKey = client.privateKey, actionId = "act-1"): SealedPayload => openSealed(answer.sealed!, privateKey, actionId);
-  return { handler, durable, statement, payload, stored, seen, asked, patches, ran, logged, open, client };
+  return { handler, durable, statement, payload, stored, seen, asked, patches, ran, timeLeft, logged, open, client };
 }
+
 
 /** One setup's own delivery, answered. */
 async function answered(slug: Slug = "run-query", options: Options = {}): Promise<EphemeralAnswer> {
@@ -319,16 +338,19 @@ describe("refusals while verifying: the code alone; nothing runs and nothing is 
 
   test("an action that moved to in_progress longer ago than the specification's timeout, plus the skew margin, is never answered", async () => {
     const limit = EPHEMERAL.timeout_ms + CLOCK_SKEW_MS;
-    expect((await answered("run-query", { action: { updated_at: ago(limit) } })).ok).toBe(true);
+    // Up to the limit the action is verified; whether its read still runs is the time left for it (below).
+    const atLimit = setup("run-query", { action: { updated_at: ago(limit) } });
+    const lastVerified = await atLimit.handler(atLimit.payload);
+    expect([lastVerified.code, atLimit.asked.length, atLimit.ran]).toEqual(["EXECUTION_EXPIRED", 1, []]);
     expect((await answered("run-query", { action: { updated_at: ago(-CLOCK_SKEW_MS) } })).ok).toBe(true);
     for (const updated_at of [ago(limit + 1), ago(-CLOCK_SKEW_MS - 1), ago(3_600_000), undefined, "yesterday"]) {
       expect([updated_at, (await refused("run-query", { action: { updated_at } })).answer.code]).toEqual([updated_at, "EXECUTION_EXPIRED"]);
     }
-    // A shorter timeout on the specification is a shorter window; none named is the most service-api accepts.
+    // A shorter timeout on the specification is a shorter window; none named is service-api's default.
     const withTimeout = (timeout_ms?: number) => SPECS.map((spec) => ({ ...spec, annotations: { execution: "ephemeral", ...(timeout_ms === undefined ? {} : { timeout_ms }) } }));
     expect((await refused("run-query", { specs: withTimeout(5000), action: { updated_at: ago(5000 + CLOCK_SKEW_MS + 1) } })).answer.code).toBe("EXECUTION_EXPIRED");
-    expect((await answered("run-query", { specs: withTimeout(), action: { updated_at: ago(EPHEMERAL_TIMEOUT_MAX_MS + CLOCK_SKEW_MS) } })).ok).toBe(true);
-    expect((await refused("run-query", { specs: withTimeout(), action: { updated_at: ago(EPHEMERAL_TIMEOUT_MAX_MS + CLOCK_SKEW_MS + 1) } })).answer.code).toBe("EXECUTION_EXPIRED");
+    expect((await answered("run-query", { specs: withTimeout(), action: { updated_at: ago(EPHEMERAL_TIMEOUT_DEFAULT_MS - ANSWER_MARGIN_MS - 1) } })).ok).toBe(true);
+    expect((await refused("run-query", { specs: withTimeout(), action: { updated_at: ago(EPHEMERAL_TIMEOUT_DEFAULT_MS + CLOCK_SKEW_MS + 1) } })).answer.code).toBe("EXECUTION_EXPIRED");
   });
 
   test("a link that is not open, or names no specification", async () => {
@@ -422,6 +444,73 @@ describe("after verifying: the code in clear, the details sealed", () => {
   });
 });
 
+describe("the execution's time: service-api waits timeout_ms for the answer, and nothing runs once it stopped waiting", () => {
+  const withTimeout = (timeout_ms: number) => SPECS.map((spec) => ({ ...spec, annotations: { execution: "ephemeral", timeout_ms } }));
+
+  test("the database step gets what is left of timeout_ms, less 2 s for the answer to travel back, counted from the earlier of when the action moved and when the delivery arrived", async () => {
+    const moved = setup("run-query", { action: { updated_at: ago(1000) } });
+    expect((await moved.handler(moved.payload)).ok).toBe(true);
+    expect(ANSWER_MARGIN_MS).toBe(2000);
+    expect(moved.timeLeft).toEqual([20000 - 1000 - 2000]);
+    // service-api's clock ahead of the worker's: counted from the delivery's arrival, never from later.
+    const ahead = setup("run-query", { action: { updated_at: ago(-3000) } });
+    expect((await ahead.handler(ahead.payload)).ok).toBe(true);
+    expect(ahead.timeLeft).toEqual([20000 - 2000]);
+    const describing = setup("describe-database", { specs: withTimeout(5000), action: { updated_at: ago(500) } });
+    expect((await describing.handler(describing.payload)).ok).toBe(true);
+    expect(describing.timeLeft).toEqual([5000 - 500 - 2000]);
+  });
+
+  test("nothing left of the execution's time once the connection is resolved: EXECUTION_EXPIRED, and the database is never asked", async () => {
+    let clock = NOW;
+    // Moved a second ago, 20 s of timeout: 17 s left for the database step when the delivery arrives.
+    const late = setup("run-query", { now: () => clock, resolving: () => void (clock += 17_000) });
+    const answer = await late.handler(late.payload);
+    expect([answer.ok, answer.code, late.ran]).toEqual([false, "EXECUTION_EXPIRED", []]);
+    clock = NOW;
+    const inTime = setup("run-query", { now: () => clock, resolving: () => void (clock += 16_999) });
+    expect((await inTime.handler(inTime.payload)).ok).toBe(true);
+    expect(inTime.timeLeft).toEqual([1]);
+  });
+
+  test("a read that gets no turn on the database while its execution's time lasts answers WORKER_BUSY in time, and never reaches the database", async () => {
+    const holder = await standIn("hold");
+    const target = await standIn("drop");
+    // One turn, taken by a request to a database that does not answer. The worker's own wait for a turn (8 s) is longer than the execution's 3 s.
+    const database = createPostgres({ maxConcurrent: 1, connectTimeoutMs: 8000, deadlineMs: 8000, warn: () => {} });
+    const holding = database.query({ ...CONNECTION, ...holder.address }, "SELECT 1", 1).catch(() => {});
+    // The turn comes back after the execution's time is up, as it would from a long request.
+    const late = setTimeout(holder.release, 3500);
+    try {
+      const env = setup("run-query", { specs: withTimeout(3000), action: { updated_at: new Date().toISOString() }, database, connection: { ...CONNECTION, ...target.address }, now: Date.now });
+      const started = Date.now();
+      const answer = await env.handler(env.payload);
+      // service-api waits 3 s; the answer leaves with time to travel back.
+      expect({ code: answer.code, inTime: Date.now() - started < 2000, reached: target.reached() }).toEqual({ code: "WORKER_BUSY", inTime: true, reached: 0 });
+    } finally {
+      clearTimeout(late);
+      holder.release();
+      await holding;
+      await holder.close();
+      await target.close();
+    }
+  }, 10_000);
+
+  test("a read still running when its execution's time is up is stopped then: QUERY_TIMEOUT, in time", async () => {
+    const target = await standIn("hold");
+    // The worker's own limits (4 s to connect, 8 s in all) are longer than the execution's 3 s.
+    const database = createPostgres({ connectTimeoutMs: 4000, deadlineMs: 8000, warn: () => {} });
+    try {
+      const env = setup("run-query", { specs: withTimeout(3000), action: { updated_at: new Date().toISOString() }, database, connection: { ...CONNECTION, ...target.address }, now: Date.now });
+      const started = Date.now();
+      const answer = await env.handler(env.payload);
+      expect({ code: answer.code, inTime: Date.now() - started < 2000, reached: target.reached() }).toEqual({ code: "QUERY_TIMEOUT", inTime: true, reached: 1 });
+    } finally {
+      await target.close();
+    }
+  }, 10_000);
+});
+
 describe("what leaves the worker", () => {
   test("the log and the clear code never hold the statement, the rows, the database's words, the reply key, the digests or the password", async () => {
     const clear: string[] = [];
@@ -470,6 +559,6 @@ describe("the pieces", () => {
   test("which payloads are executions; every code this worker answers is one service-api accepts", () => {
     expect(isEphemeralPayload({ action: EXECUTE_ACTION })).toBe(true);
     for (const action of ["service:action:create", "service:action:update", undefined]) expect(isEphemeralPayload({ action, specification: { slug: "run-query" } })).toBe(false);
-    for (const code of ["ACTION_NOT_IN_PROGRESS", "NOT_ACTION_CREATOR", "PARAMETERS_MISMATCH", "REPLY_KEY_MISMATCH", "NOT_A_READ_ACTION", "ACTION_NOT_EPHEMERAL", "EXECUTION_EXPIRED", "LINK_NOT_READY", "ALREADY_TAKEN", "QUERY_FAILED", "WRITE_STATEMENT", "DESTRUCTIVE_STATEMENT", "RESULT_TOO_LARGE", "WORKER"]) expect(WIRE_CODE.test(code)).toBe(true);
+    for (const code of ["ACTION_NOT_IN_PROGRESS", "NOT_ACTION_CREATOR", "PARAMETERS_MISMATCH", "REPLY_KEY_MISMATCH", "NOT_A_READ_ACTION", "ACTION_NOT_EPHEMERAL", "EXECUTION_EXPIRED", "LINK_NOT_READY", "ALREADY_TAKEN", "WORKER_BUSY", "QUERY_TIMEOUT", "QUERY_FAILED", "WRITE_STATEMENT", "DESTRUCTIVE_STATEMENT", "RESULT_TOO_LARGE", "WORKER"]) expect(WIRE_CODE.test(code)).toBe(true);
   });
 });

@@ -40,7 +40,7 @@ import { classify } from "./classify";
 import type { DatabaseConnection, ResolveConnection } from "./connection";
 import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError, REPORT_RETRY_MS } from "./platform";
 import { codeOf, logText } from "./logText";
-import { type Database, type QueryResult, QueryError, redact } from "./postgres";
+import { type Database, type QueryResult, QueryError, type RequestOptions, redact } from "./postgres";
 import { CommandError, type QueryParameters, READ_ACTIONS, type ReadActionSlug, type ReadParameters, isEphemeral, parseReadParameters } from "./protocol";
 import { SEALED_MAX_BYTES, type Sealed, type SealedPayload, checkReplyKey, seal } from "./seal";
 
@@ -133,13 +133,13 @@ const writeRefused = (kind: "write" | "destructive", verb: string | null, reason
     ? new QueryError(`this statement writes (${verb}): run it as the link's run-statement action with kind "write"`, 409, "WRITE_STATEMENT")
     : new QueryError(`this statement changes or removes data, or acts on the server (${reasons.join(", ") || verb}): run it as the link's run-statement action with kind "destructive"`, 409, "DESTRUCTIVE_STATEMENT");
 
-export async function runOnDatabase(database: Database, { slug, parameters }: { slug: ReadActionSlug; parameters: QueryParameters }, connection: DatabaseConnection): Promise<unknown> {
-  if (slug === "describe-database") return database.describe(connection);
+export async function runOnDatabase(database: Database, { slug, parameters }: { slug: ReadActionSlug; parameters: QueryParameters }, connection: DatabaseConnection, options?: RequestOptions): Promise<unknown> {
+  if (slug === "describe-database") return database.describe(connection, options);
   const sql = parameters.sql!;
   const { kind, verb, reasons } = classify(sql);
   if (kind !== "read") throw writeRefused(kind, verb, reasons);
   try {
-    return await database.query(connection, sql, parameters.limit!, "read");
+    return await database.query(connection, sql, parameters.limit!, "read", options);
   } catch (error) {
     // A read the database refused as a write (a function with side effects): treated as destructive.
     if (error instanceof QueryError && error.code === "READ_ONLY") throw writeRefused("destructive", verb, ["a write inside a read"]);

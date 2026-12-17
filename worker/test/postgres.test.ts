@@ -15,6 +15,7 @@ import {
   createPostgres,
 } from "../src/postgres";
 import { asAdmin, db, integration } from "./database";
+import { standIn } from "./standIn";
 
 // Against the local database (dev/setup.sh): `shop`, seeded by dev/seed.sql. `db.readOnly` is
 // the role the browser connects as; `db.admin` is the superuser, used through `asSuperuser` where
@@ -449,6 +450,80 @@ integration("turns on the database", () => {
     expect(await failure(one.query(db.admin, "SELECT 1", 10))).toMatchObject({ code: "ROLE_NOT_SUPPORTED" });
     expect((await one.query(db.readOnly, "SELECT 1", 10)).rows).toEqual([[1]]);
     expect((await one.describe(db.readOnly)).engine).toBe("postgresql");
+  });
+});
+
+describe("a request's time left (RequestOptions): the shorter of it and the worker's own limits holds; no database needed", () => {
+  const at = (address: { host: string; port: number }) => ({ host: address.host, port: address.port, database: "shop", user: "app", password: "pw", ssl: false });
+
+  test("waiting for a turn ends with the time left: WORKER_BUSY, and the request never connects", async () => {
+    const holder = await standIn("hold");
+    const target = await standIn("drop");
+    const one = createPostgres({ maxConcurrent: 1, connectTimeoutMs: 5000, deadlineMs: 5000, warn: () => {} });
+    const holding = one.query(at(holder.address), "SELECT 1", 1).catch(() => {});
+    try {
+      const started = Date.now();
+      expect(await failure(one.query(at(target.address), "SELECT 1", 1, "read", { timeLeftMs: 300 }))).toMatchObject({ status: 429, code: "WORKER_BUSY", message: "the worker is running the most requests it runs at once (1) and none ended within 300 ms: nothing ran, try again" });
+      expect(Date.now() - started).toBeLessThan(1000);
+      expect(target.reached()).toBe(0);
+    } finally {
+      holder.release();
+      await holding;
+      await holder.close();
+      await target.close();
+    }
+  });
+
+  test("a turn that comes once no time is left is given back unused: WORKER_BUSY, and the request never connects", async () => {
+    let clock = 0;
+    const holder = await standIn("hold");
+    const target = await standIn("drop");
+    const one = createPostgres({ maxConcurrent: 1, connectTimeoutMs: 5000, deadlineMs: 5000, now: () => clock, warn: () => {} });
+    const holding = one.query(at(holder.address), "SELECT 1", 1).catch(() => {});
+    try {
+      const waiting = failure(one.query(at(target.address), "SELECT 1", 1, "read", { timeLeftMs: 2000 }));
+      while (holder.reached() < 1) await Bun.sleep(5);
+      // The worker's clock passes the time left while the request waits (a stalled process), and then the turn comes back.
+      clock = 2000;
+      holder.release();
+      expect(await waiting).toMatchObject({ status: 429, code: "WORKER_BUSY", message: "a turn on the database came only after the 2000 ms this request had: nothing ran, try again" });
+      expect(target.reached()).toBe(0);
+      // That turn is free again: the next request connects at once.
+      expect(await failure(one.query(at(target.address), "SELECT 1", 1))).toMatchObject({ code: "DATABASE_UNREACHABLE" });
+      expect(target.reached()).toBe(1);
+    } finally {
+      await holding;
+      await holder.close();
+      await target.close();
+    }
+  });
+
+  test("a request still running when its time left is up is dropped then, query or describe: QUERY_TIMEOUT, and its turn comes back", async () => {
+    const silent = await standIn("hold");
+    const target = await standIn("drop");
+    const one = createPostgres({ maxConcurrent: 1, connectTimeoutMs: 5000, deadlineMs: 5000, now: () => 0, warn: () => {} });
+    try {
+      const started = Date.now();
+      const timedOut = { status: 408, code: "QUERY_TIMEOUT", message: "the request did not end within the 300 ms it had left" };
+      expect(await failure(one.query(at(silent.address), "SELECT 1", 1, "read", { timeLeftMs: 300 }))).toMatchObject(timedOut);
+      expect(await failure(one.describe(at(silent.address), { timeLeftMs: 300 }))).toMatchObject(timedOut);
+      expect(Date.now() - started).toBeLessThan(2000);
+      // With the one turn held, this would wait its 300 ms and be WORKER_BUSY.
+      expect(await failure(one.query(at(target.address), "SELECT 1", 1, "read", { timeLeftMs: 300 }))).toMatchObject({ code: "DATABASE_UNREACHABLE" });
+    } finally {
+      await silent.close();
+      await target.close();
+    }
+  });
+
+  test("a time left longer than the worker's own deadline changes nothing: the deadline holds", async () => {
+    const silent = await standIn("hold");
+    const one = createPostgres({ connectTimeoutMs: 5000, deadlineMs: 300, now: () => 0, warn: () => {} });
+    try {
+      expect(await failure(one.query(at(silent.address), "SELECT 1", 1, "read", { timeLeftMs: 60_000 }))).toMatchObject({ status: 424, code: "DATABASE_UNREACHABLE", message: "the database did not answer within 300 ms" });
+    } finally {
+      await silent.close();
+    }
   });
 });
 

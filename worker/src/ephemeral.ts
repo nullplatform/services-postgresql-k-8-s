@@ -34,7 +34,11 @@
  *      follow the read's rules (protocol.ts) and the reply key is usable.
  *   3. `/authz`: the creator holds `service:link:read` at the link's NRN.
  *   4. the database, exactly as a durable read (readAction.ts): run-query classified and run READ
- *      ONLY; describe-database lists the user schemas.
+ *      ONLY; describe-database lists the user schemas. service-api waits `timeout_ms` for the answer
+ *      and then ends the action `failed`, so the database step gets only what is left of it, less
+ *      ANSWER_MARGIN_MS for the answer to travel back (postgres.ts RequestOptions): nothing left
+ *      before it is EXECUTION_EXPIRED; no turn on the database while it lasts is WORKER_BUSY, and
+ *      neither runs anything; a read still running when it ends is stopped (QUERY_TIMEOUT).
  *   5. the answer sealed (seal.ts v1, bound to the action id) to the delivery's `reply_key`, the one
  *      step 2 found bound to the action. The delivery cannot choose another key: a key the action
  *      does not bind is refused before anything runs. A refusal in step 2 answers its code alone.
@@ -58,6 +62,12 @@ export const WIRE_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 
 /** How far this worker's clock and service-api's may drift apart when the action's age is checked. */
 export const CLOCK_SKEW_MS = 5_000;
+
+/**
+ * Kept out of the database step's time for the answer to travel back (stdout, the agent,
+ * notifications-api) before service-api's `timeout_ms` is up.
+ */
+export const ANSWER_MARGIN_MS = 2_000;
 
 const DIGEST = /^[0-9a-f]{64}$/;
 
@@ -101,6 +111,8 @@ interface Delivery {
 /** The action as verified: what the read runs with. Its answer is sealed to the delivery's reply key. */
 interface EphemeralVerified extends Pick<Verified, "link" | "slug" | "createdBy"> {
   parameters: QueryParameters;
+  /** When, on this worker's clock, the database step must have ended for its answer to reach service-api in time. */
+  answerBy: number;
 }
 
 /** The delivery's identifiers, when every one is well formed. */
@@ -126,7 +138,7 @@ export function createEphemeralReadHandler({ platform, database, resolveConnecti
   const running = new Set<string>();
 
   /** The action and the link as service-api has them; see (2) above. */
-  async function verify({ actionId, linkId, slug: deliveredSlug, requestedBy, digest, replyKey }: Delivery): Promise<EphemeralVerified> {
+  async function verify({ actionId, linkId, slug: deliveredSlug, requestedBy, digest, replyKey }: Delivery, received: number): Promise<EphemeralVerified> {
     const action = await platform.getLinkAction(linkId, actionId);
     if (String(action.link_id ?? "") !== linkId) throw new CommandError(`action ${actionId} is not an action of link ${linkId}`, 403, "NOT_A_READ_ACTION");
     if (action.status !== "in_progress") throw new CommandError(`action ${actionId} is ${action.status ?? "unknown"}, not in_progress`, 409, "ACTION_NOT_IN_PROGRESS");
@@ -146,12 +158,16 @@ export function createEphemeralReadHandler({ platform, database, resolveConnecti
     if (!isReadSlug(slug) || slug !== deliveredSlug) throw new CommandError(`action ${actionId} is not one of the link's read actions (${READ_ACTIONS.join(", ")})`, 403, "NOT_A_READ_ACTION");
     if (!isEphemeral(specification)) throw new CommandError(`action ${actionId} is not ephemeral`, 409, "ACTION_NOT_EPHEMERAL");
     const updatedAt = Date.parse(action.updated_at ?? "");
+    const timeoutMs = ephemeralTimeoutMs(specification);
     const age = now() - updatedAt;
-    if (!Number.isFinite(updatedAt) || age > ephemeralTimeoutMs(specification) + CLOCK_SKEW_MS || age < -CLOCK_SKEW_MS) throw new CommandError(`action ${actionId} moved to in_progress outside the time its execution is answered in`, 409, "EXECUTION_EXPIRED");
+    if (!Number.isFinite(updatedAt) || age > timeoutMs + CLOCK_SKEW_MS || age < -CLOCK_SKEW_MS) throw new CommandError(`action ${actionId} moved to in_progress outside the time its execution is answered in`, 409, "EXECUTION_EXPIRED");
     if (link.status !== "active" && link.status !== "updating") throw new CommandError(`link ${linkId} is not active (status ${link.status ?? "unknown"})`, 409, "LINK_NOT_READY");
     const parameters = parseEphemeralReadParameters(slug, action.parameters);
     checkReplyKey(replyKey);
-    return { link, slug, parameters, createdBy };
+    // service-api's wait started when the action moved, a little before the delivery arrived; with
+    // its clock ahead of this one, from the arrival: the later of the two would overstate the time left.
+    const answerBy = Math.min(updatedAt, received) + timeoutMs - ANSWER_MARGIN_MS;
+    return { link, slug, parameters, createdBy, answerBy };
   }
 
   /** A failure: its code in the form service-api accepts, and its details sealed when the key is known to be bound to the action. */
@@ -169,9 +185,10 @@ export function createEphemeralReadHandler({ platform, database, resolveConnecti
 
   async function run(delivery: Delivery): Promise<EphemeralAnswer> {
     const { actionId, replyKey } = delivery;
+    const received = now();
     let verified: EphemeralVerified;
     try {
-      verified = await verify(delivery);
+      verified = await verify(delivery, received);
     } catch (error) {
       log(`[sql-browser] ephemeral read action ${actionId} refused: ${logText(error, [])}`);
       return failure(error, actionId);
@@ -183,7 +200,9 @@ export function createEphemeralReadHandler({ platform, database, resolveConnecti
       const connection = await resolveConnection(verified.link);
       // Known to the scrubber from here on, whatever fails next.
       secrets.push(connection.password);
-      let data = await runOnDatabase(database, verified, connection);
+      const timeLeftMs = verified.answerBy - now();
+      if (timeLeftMs <= 0) throw new CommandError(`the time to answer action ${actionId} ran out before the database was asked`, 409, "EXECUTION_EXPIRED");
+      let data = await runOnDatabase(database, verified, connection, { timeLeftMs });
       if (slug === "run-query") {
         const fitted = fitRows(data as QueryResult, sealMaxBytes);
         if (!fitted) throw new CommandError(`the answer's columns alone take more than the ${sealMaxBytes} bytes one answer may hold`, 413, "RESULT_TOO_LARGE");

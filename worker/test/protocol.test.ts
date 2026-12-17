@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import Ajv from "ajv";
 import { DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_STATEMENT_TIMEOUT_MS } from "../src/postgres";
-import { CommandError, DEFAULT_LIMIT, EPHEMERAL_READ_PARAMETERS, EPHEMERAL_TIMEOUT_MAX_MS, LIMIT_MAX, READ_ACTIONS, SQL_MAX, ephemeralTimeoutMs, isEphemeral, parseEphemeralReadParameters, parseReadParameters } from "../src/protocol";
+import { CommandError, DEFAULT_LIMIT, EPHEMERAL_READ_PARAMETERS, EPHEMERAL_TIMEOUT_DEFAULT_MS, EPHEMERAL_TIMEOUT_MAX_MS, LIMIT_MAX, READ_ACTIONS, SQL_MAX, ephemeralTimeoutMs, isEphemeral, parseEphemeralReadParameters, parseReadParameters } from "../src/protocol";
 
 const REPLY_KEY = "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM";
 
@@ -160,10 +160,12 @@ describe("the action specifications the service publishes", () => {
     }
   });
 
-  test("the annotations: only execution ephemeral counts, and a timeout service-api would not accept is the most it does", () => {
+  test("the annotations: only execution ephemeral counts; a timeout above the most service-api accepts is that most, and none is service-api's default", () => {
     for (const annotations of [undefined, null, {}, { execution: "durable" }, { execution: true }, "ephemeral", ["ephemeral"]]) expect(isEphemeral({ annotations })).toBe(false);
     expect(isEphemeral(undefined)).toBe(false);
-    expect(ephemeralTimeoutMs({ annotations: { execution: "ephemeral", timeout_ms: 15000 } })).toBe(15000);
-    for (const timeout_ms of [undefined, 0, -1, 1.5, "20000", 60000]) expect(ephemeralTimeoutMs({ annotations: { execution: "ephemeral", timeout_ms } })).toBe(EPHEMERAL_TIMEOUT_MAX_MS);
+    expect([EPHEMERAL_TIMEOUT_DEFAULT_MS, EPHEMERAL_TIMEOUT_MAX_MS]).toEqual([15000, 25000]);
+    expect(ephemeralTimeoutMs({ annotations: { execution: "ephemeral", timeout_ms: 20000 } })).toBe(20000);
+    for (const timeout_ms of [25001, 60000]) expect(ephemeralTimeoutMs({ annotations: { execution: "ephemeral", timeout_ms } })).toBe(EPHEMERAL_TIMEOUT_MAX_MS);
+    for (const timeout_ms of [undefined, 0, -1, 1.5, "20000"]) expect(ephemeralTimeoutMs({ annotations: { execution: "ephemeral", timeout_ms } })).toBe(EPHEMERAL_TIMEOUT_DEFAULT_MS);
   });
 });

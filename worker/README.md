@@ -147,11 +147,15 @@ delivery, failing closed:
    `reply_key` (`REPLY_KEY_MISMATCH`, also when the action holds no such digest).
 3. Its specification is one of the link specification's reads, the slug the delivery names (`NOT_A_READ_ACTION`), and
    ephemeral (`ACTION_NOT_EPHEMERAL`). Its `updated_at` (when it moved to `in_progress`) is no older than the
-   specification's `timeout_ms` (25 s when it names none) plus 5 s for clock skew, and no more than 5 s ahead
+   specification's `timeout_ms` (15 s when it names none, as service-api) plus 5 s for clock skew, and no more than 5 s ahead
    (`EXECUTION_EXPIRED`): an action left `in_progress` is never answered later. The link is active or updating
    (`LINK_NOT_READY`); the parameters follow the read's rules and the reply key is usable (`BAD_REQUEST`).
 4. `/authz` (`service:link:read` for the creator), then the database exactly as a durable read (classified, READ ONLY,
-   the same caps). Its limits sit under the 20 s timeout: 3 s to connect, 10 s of `statement_timeout`.
+   the same caps). Its limits sit under the 20 s timeout: 3 s to connect, 10 s of `statement_timeout`. service-api
+   stops waiting at `timeout_ms` and ends the action `failed`, so the database step gets only what is left of it,
+   counted from the earlier of `updated_at` and the delivery's arrival, less 2 s for the answer to travel back. With
+   nothing left by then the read is `EXECUTION_EXPIRED`; with no turn on the database while it lasts, `WORKER_BUSY`;
+   neither touches the database. A read still running when it is up is stopped (`QUERY_TIMEOUT`).
 5. The answer is sealed (seal v1, bound to the action id) to the delivery's `reply_key`, the one step 2 found bound to
    the action. The plugin opens it with the private half of that key pair and then drops it.
 
@@ -175,7 +179,8 @@ reads it.
 In the worker, at most `SQL_BROWSER_MAX_CONCURRENT_REQUESTS` (8) of them hold a connection at once, whatever the link:
 the others wait their turn, in order of arrival, for as long as one request may take (the deadline: the connect
 timeout, two statement timeouts and 5 s, 28 s by default). One that gets no turn by then fails with `WORKER_BUSY`
-without touching the database. A request's own deadline starts once it has its turn.
+without touching the database. A request's own deadline starts once it has its turn. An ephemeral read waits and
+runs no longer than its execution has left ([above](#the-reads-are-ephemeral-srcephemeralts), step 4).
 
 ### `describe-database` — no parameters
 

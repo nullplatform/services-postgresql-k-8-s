@@ -107,8 +107,10 @@ export function parseEphemeralReadParameters(slug: ReadActionSlug, raw: unknown)
 
 /** The annotation value of a specification whose actions run through the execute call (ephemeral.ts). */
 export const EPHEMERAL = "ephemeral";
-/** The most `timeout_ms` service-api accepts on an ephemeral specification, and the one used when it names none. */
+/** The most `timeout_ms` service-api accepts on an ephemeral specification. */
 export const EPHEMERAL_TIMEOUT_MAX_MS = 25_000;
+/** How long service-api waits for the answer when an ephemeral specification names no `timeout_ms`. */
+export const EPHEMERAL_TIMEOUT_DEFAULT_MS = 15_000;
 
 const annotationsOf = (specification: { annotations?: unknown } | undefined) => (isRecord(specification?.annotations) ? specification.annotations : {});
 
@@ -117,8 +119,8 @@ export function isEphemeral(specification: { annotations?: unknown } | undefined
   return annotationsOf(specification).execution === EPHEMERAL;
 }
 
-/** How long service-api waits for an ephemeral action's answer: its `annotations.timeout_ms`, never more than the most it accepts. */
+/** How long service-api waits for an ephemeral action's answer: its `annotations.timeout_ms`, never more than the most it accepts, or service-api's default. */
 export function ephemeralTimeoutMs(specification: { annotations?: unknown } | undefined): number {
   const value = annotationsOf(specification).timeout_ms;
-  return typeof value === "number" && Number.isInteger(value) && value > 0 ? Math.min(value, EPHEMERAL_TIMEOUT_MAX_MS) : EPHEMERAL_TIMEOUT_MAX_MS;
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? Math.min(value, EPHEMERAL_TIMEOUT_MAX_MS) : EPHEMERAL_TIMEOUT_DEFAULT_MS;
 }
