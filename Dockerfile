@@ -11,7 +11,7 @@
 # The same bun the worker is tested with (.github/workflows/worker.yml bun-version): move both together.
 # It runs on the builder's own platform and cross-compiles for TARGETARCH, so a multi-platform build
 # never runs bun under emulation (the dependencies are plain JavaScript, nothing native to rebuild).
-FROM --platform=$BUILDPLATFORM oven/bun:1.4.2-alpine AS build
+FROM --platform=$BUILDPLATFORM oven/bun:1.4.5-alpine AS build
 WORKDIR /w
 COPY worker/package.json worker/bun.lock worker/.npmrc ./
 RUN bun install --frozen-lockfile --production
