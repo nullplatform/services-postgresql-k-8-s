@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import Ajv from "ajv";
 import { DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_STATEMENT_TIMEOUT_MS } from "../src/postgres";
-import { CommandError, DEFAULT_LIMIT, EPHEMERAL_TIMEOUT_MAX_MS, LIMIT_MAX, READ_ACTIONS, READ_PARAMETERS, SQL_MAX, ephemeralTimeoutMs, isEphemeral, parseReadParameters } from "../src/protocol";
+import { CommandError, DEFAULT_LIMIT, EPHEMERAL_READ_PARAMETERS, EPHEMERAL_TIMEOUT_MAX_MS, LIMIT_MAX, READ_ACTIONS, SQL_MAX, ephemeralTimeoutMs, isEphemeral, parseEphemeralReadParameters, parseReadParameters } from "../src/protocol";
 
 const REPLY_KEY = "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM";
 
@@ -61,6 +61,26 @@ describe("protocol: a read action's parameters", () => {
   });
 });
 
+describe("protocol: an ephemeral read action's parameters", () => {
+  test("they hold no reply key: it comes with the execute call", () => {
+    expect(parseEphemeralReadParameters("describe-database", {})).toEqual({});
+    expect(parseEphemeralReadParameters("describe-database", null)).toEqual({});
+    expect(parseEphemeralReadParameters("run-query", { sql: "select 1" })).toEqual({ sql: "select 1", limit: DEFAULT_LIMIT });
+    expect(parseEphemeralReadParameters("run-query", { sql: "select 1", limit: 5 })).toEqual({ sql: "select 1", limit: 5 });
+  });
+
+  test("a reply key among them is refused like any field the specification does not declare", () => {
+    expect(refusal(() => parseEphemeralReadParameters("describe-database", { reply_key: REPLY_KEY }))).toMatchObject({ status: 400, code: "BAD_REQUEST", message: "unexpected parameter(s): reply_key" });
+    expect(refusal(() => parseEphemeralReadParameters("run-query", { sql: "select 1", reply_key: REPLY_KEY }))).toMatchObject({ status: 400, code: "BAD_REQUEST", message: "unexpected parameter(s): reply_key" });
+  });
+
+  test("the statement and the limit follow the same rules as a durable read's", () => {
+    for (const parameters of [{}, { sql: "" }, { sql: "x".repeat(SQL_MAX + 1) }, { sql: "select 1", limit: 0 }, { sql: "select 1", limit: LIMIT_MAX + 1 }, "select 1"]) {
+      expect(refusal(() => parseEphemeralReadParameters("run-query", parameters))).toMatchObject({ status: 400, code: "BAD_REQUEST" });
+    }
+  });
+});
+
 describe("the action specifications the service publishes", () => {
   const read = (slug: string) => JSON.parse(readFileSync(join(import.meta.dir, `../../postgres-db/specs/links/database-user/actions/${slug}.json.tpl`), "utf8"));
   const ajv = new Ajv({ strict: false });
@@ -76,9 +96,12 @@ describe("the action specifications the service publishes", () => {
       const spec = read(slug);
       expect(spec).toMatchObject({ slug, type: "custom", retryable: false, parallelize: true });
       expect(spec.parameters.schema.additionalProperties).toBe(false);
-      expect(Object.keys(spec.parameters.schema.properties).sort()).toEqual([...READ_PARAMETERS[slug]].sort());
-      expect(spec.parameters.schema.required).toContain("reply_key");
-      expect(spec.parameters.schema.uiSchema.elements.map((element: { scope: string }) => element.scope)).toEqual(READ_PARAMETERS[slug].map((field) => `#/properties/${field}`));
+      expect(Object.keys(spec.parameters.schema.properties).sort()).toEqual([...EPHEMERAL_READ_PARAMETERS[slug]].sort());
+      expect(spec.parameters.schema.uiSchema.elements.map((element: { scope: string }) => element.scope)).toEqual(EPHEMERAL_READ_PARAMETERS[slug].map((field) => `#/properties/${field}`));
+      // The reply key comes with the execute call, not as a parameter.
+      expect(spec.parameters.schema.properties.reply_key).toBeUndefined();
+      expect(spec.parameters.schema.required).not.toContain("reply_key");
+      expect(JSON.stringify(spec.parameters)).not.toContain("reply_key");
       // Answered in the execute call and never stored: nothing to declare.
       expect(spec.results).toEqual({ schema: {}, values: {} });
       expect(spec.annotations).toEqual({ execution: "ephemeral", timeout_ms: 20000 });
@@ -102,25 +125,38 @@ describe("the action specifications the service publishes", () => {
   test("the run-query schema accepts what the worker accepts, and refuses what it refuses", () => {
     const valid = ajv.compile(read("run-query").parameters.schema);
     const cases: Array<Record<string, unknown>> = [
-      { sql: "select 1", reply_key: REPLY_KEY },
-      { sql: "select 1", limit: 1000, reply_key: REPLY_KEY },
-      { sql: "x".repeat(SQL_MAX), reply_key: REPLY_KEY },
-      { sql: "", reply_key: REPLY_KEY },
-      { sql: "select 1", limit: 0, reply_key: REPLY_KEY },
-      { sql: "select 1", limit: 1001, reply_key: REPLY_KEY },
-      { sql: "select 1", limit: 1.5, reply_key: REPLY_KEY },
-      { sql: "select 1", reply_key: "short" },
       { sql: "select 1" },
-      { sql: "select 1", reply_key: REPLY_KEY, other: 1 },
+      { sql: "select 1", limit: 1000 },
+      { sql: "x".repeat(SQL_MAX) },
+      { sql: "" },
+      { sql: "select 1", limit: 0 },
+      { sql: "select 1", limit: 1001 },
+      { sql: "select 1", limit: 1.5 },
+      { limit: 5 },
+      { sql: "select 1", reply_key: REPLY_KEY },
+      { sql: "select 1", other: 1 },
     ];
     for (const parameters of cases) {
       let accepted = true;
       try {
-        parseReadParameters("run-query", parameters);
+        parseEphemeralReadParameters("run-query", parameters);
       } catch {
         accepted = false;
       }
       expect([JSON.stringify(parameters).slice(0, 60), valid(parameters)]).toEqual([JSON.stringify(parameters).slice(0, 60), accepted]);
+    }
+  });
+
+  test("the describe-database schema accepts no parameters at all, as the worker does", () => {
+    const valid = ajv.compile(read("describe-database").parameters.schema);
+    for (const parameters of [{}, { reply_key: REPLY_KEY }, { schema: "public" }]) {
+      let accepted = true;
+      try {
+        parseEphemeralReadParameters("describe-database", parameters);
+      } catch {
+        accepted = false;
+      }
+      expect([JSON.stringify(parameters), valid(parameters)]).toEqual([JSON.stringify(parameters), accepted]);
     }
   });
 

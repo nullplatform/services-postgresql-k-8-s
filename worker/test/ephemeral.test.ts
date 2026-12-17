@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import type { DatabaseConnection } from "../src/connection";
-import { parametersDigest } from "../src/digest";
+import { parametersDigest, replyKeyDigest } from "../src/digest";
 import { CLOCK_SKEW_MS, EXECUTE_ACTION, type EphemeralAnswer, WIRE_CODE, createEphemeralReadHandler, isEphemeralPayload } from "../src/ephemeral";
 import { type Link, type LinkAction, type Platform, PlatformError, type Specification } from "../src/platform";
 import { type Database, type DatabaseDescription, QueryError, type QueryResult, type TransactionMode } from "../src/postgres";
@@ -9,9 +10,10 @@ import { createReadActionHandler } from "../src/readAction";
 import { type SealedPayload, createReplyKey, openSealed } from "../src/seal";
 import { createStatementHandler } from "../src/statement";
 
-// The reads as ephemeral link actions (ephemeral.ts): service-api moves the action to in_progress and
-// delivers its identifiers synchronously; the worker reads the action back, verifies it, runs it and
-// answers on stdout, sealed to the action's own reply key, without ever writing to the action.
+// The reads as ephemeral link actions (ephemeral.ts): service-api moves the action to in_progress, binds
+// the execute call's reply key to it (results.reply_key_sha256), and delivers its identifiers and that
+// key synchronously; the worker reads the action back, verifies it, runs it and answers on stdout,
+// sealed to the delivered key once the action binds it, without ever writing to the action.
 
 const NRN = "organization=1:account=2:namespace=3:application=4";
 const LINK: Link = { id: "lnk-1", status: "active", specification_id: "ls-1", entity_nrn: NRN };
@@ -37,7 +39,7 @@ type Slug = "run-query" | "describe-database" | "run-statement";
 
 interface Options {
   link?: Link;
-  /** Fields of the stored action that differ from an in_progress run-query of `user-7`, moved a second ago. */
+  /** Fields of the stored action that differ from an in_progress run-query of `user-7`, moved a second ago, bound to the delivered key. */
   action?: Partial<LinkAction>;
   /** Fields of the delivery that differ from the identifiers service-api sends for that action. */
   notification?: Record<string, unknown>;
@@ -51,10 +53,12 @@ interface Options {
 
 function setup(slug: Slug = "run-query", options: Options = {}) {
   const client = createReplyKey();
-  const parameters: Record<string, unknown> =
-    slug === "describe-database" ? { reply_key: client.replyKey } : slug === "run-query" ? { sql: SQL, limit: 50, reply_key: client.replyKey } : { sql: SQL, kind: "write" };
+  // An ephemeral read's parameters hold no reply key: it comes with the execute call.
+  const parameters: Record<string, unknown> = slug === "describe-database" ? {} : slug === "run-query" ? { sql: SQL, limit: 50 } : { sql: SQL, kind: "write" };
   const specificationId = SPECS.find((spec) => spec.slug === slug)!.id;
-  const stored: LinkAction = { id: "act-1", link_id: "lnk-1", status: "in_progress", specification_id: specificationId, created_by: "user-7", parameters, results: {}, updated_at: ago(1000), ...options.action };
+  // What the execute call stored when it moved the action to in_progress: the digest of the key it received.
+  const results = { reply_key_sha256: replyKeyDigest(client.replyKey) };
+  const stored: LinkAction = { id: "act-1", link_id: "lnk-1", status: "in_progress", specification_id: specificationId, created_by: "user-7", parameters, results, updated_at: ago(1000), ...options.action };
   const seen: string[] = [];
   const asked: Array<{ user: string; permission: string; nrn: string }> = [];
   const patches: unknown[] = [];
@@ -89,7 +93,7 @@ function setup(slug: Slug = "run-query", options: Options = {}) {
   const handler = createEphemeralReadHandler({ ...deps, now: () => NOW });
   const durable = createReadActionHandler(deps);
   const statement = createStatementHandler({ ...deps, claimSettleMs: 0, reportRetryMs: [0, 0, 0] });
-  // What service-api sends: identifiers only, never the parameters.
+  // What service-api sends: identifiers and the execute call's reply key, never the parameters.
   const payload: Record<string, unknown> = {
     action: EXECUTE_ACTION,
     id: "act-1",
@@ -98,6 +102,7 @@ function setup(slug: Slug = "run-query", options: Options = {}) {
     created_by: "user-7",
     requested_by: "user-7",
     parameters_digest: parametersDigest(stored.parameters),
+    reply_key: client.replyKey,
     specification: { id: specificationId, slug },
     link: { id: "lnk-1", entity_nrn: NRN, specification: { id: "ls-1", slug: "database-user" } },
     service: { id: "svc-1", specification: { id: "spec-pg", slug: "postgres-db" } },
@@ -114,7 +119,7 @@ async function answered(slug: Slug = "run-query", options: Options = {}): Promis
 }
 
 describe("an execution the worker answers", () => {
-  test("run-query: the stored statement and limit, READ ONLY, sealed to the stored reply key; the action is never written", async () => {
+  test("run-query: the stored statement and limit, READ ONLY, sealed to the delivered reply key; the action is never written", async () => {
     const env = setup();
     const answer = await env.handler(env.payload);
     expect(Object.keys(answer).sort()).toEqual(["ok", "sealed"]);
@@ -143,35 +148,111 @@ describe("an execution the worker answers", () => {
     expect((await answered("run-query", { link: { ...LINK, status: "updating" } })).ok).toBe(true);
   });
 
-  test("the same action delivered twice at once runs once", async () => {
+});
+
+describe("an action is executed once", () => {
+  test("the same delivery twice at once in this process: the second is ALREADY_TAKEN, the code alone", async () => {
     const env = setup();
     const [first, second] = await Promise.all([env.handler(env.payload), env.handler(env.payload)]);
-    expect([first.ok, second.ok, second.code]).toEqual([true, false, "ALREADY_TAKEN"]);
+    expect([first.ok, second]).toEqual([true, { ok: false, code: "ALREADY_TAKEN" }]);
     expect(env.ran).toHaveLength(1);
+    expect(env.seen).toEqual(["action", "link", "specifications"]);
+  });
+
+  test("a second execute after the first ended: the action is no longer in_progress, whatever key it brings", async () => {
+    for (const status of ["success", "failed"]) {
+      const env = setup("run-query", { action: { status } });
+      for (const replyKey of [env.client.replyKey, createReplyKey().replyKey]) {
+        expect(await env.handler({ ...env.payload, reply_key: replyKey })).toEqual({ ok: false, code: "ACTION_NOT_IN_PROGRESS" });
+      }
+      expect(env.ran).toEqual([]);
+      expect(env.asked).toEqual([]);
+    }
+  });
+
+  test("a second execute while the first runs, with its own key: the action binds the first one's, so it is refused", async () => {
+    const env = setup();
+    const second = createReplyKey();
+    expect(await env.handler({ ...env.payload, reply_key: second.replyKey })).toEqual({ ok: false, code: "REPLY_KEY_MISMATCH" });
+    expect(env.ran).toEqual([]);
   });
 });
 
-describe("the answer is sealed to the action's own reply key", () => {
-  test("a delivery that carries another key cannot choose where the answer is sealed", async () => {
+describe("the answer is sealed to the delivered reply key, once the action binds it", () => {
+  test("the answer opens with the private half of the delivered key, and with no other", async () => {
+    const env = setup();
+    const answer = await env.handler(env.payload);
+    expect(env.open(answer, env.client.privateKey)).toEqual({ ok: true, data: ANSWER });
+    expect(() => env.open(answer, createReplyKey().privateKey)).toThrow();
+  });
+
+  test("a delivered key the action does not bind: REPLY_KEY_MISMATCH, the code alone, before the link, /authz or the database", async () => {
+    const env = setup();
+    const answer = await env.handler({ ...env.payload, reply_key: createReplyKey().replyKey });
+    expect(answer).toEqual({ ok: false, code: "REPLY_KEY_MISMATCH" });
+    expect(env.seen).toEqual(["action"]);
+    expect(env.asked).toEqual([]);
+    expect(env.ran).toEqual([]);
+    expect(env.patches).toEqual([]);
+  });
+
+  test("an action whose results hold no reply key digest, or a malformed one, binds no key: refused the same way", async () => {
+    const variants: Array<(digest: string) => LinkAction["results"]> = [
+      () => ({}),
+      () => null,
+      () => undefined,
+      () => ({ reply_key_sha256: null }),
+      () => ({ reply_key_sha256: 7 }),
+      () => ({ reply_key_sha256: "" }),
+      (digest) => ({ reply_key_sha256: digest.toUpperCase() }),
+      (digest) => ({ reply_key_sha256: `${digest}0` }),
+      (digest) => ({ reply_key_sha256: digest.slice(1) }),
+      (digest) => ({ reply_key_sha256: [digest] }),
+      (digest) => ({ sealed: digest }),
+    ];
+    for (const variant of variants) {
+      const env = setup();
+      env.stored.results = variant(replyKeyDigest(env.client.replyKey));
+      expect([JSON.stringify(env.stored.results), await env.handler(env.payload)]).toEqual([JSON.stringify(env.stored.results), { ok: false, code: "REPLY_KEY_MISMATCH" }]);
+      expect(env.seen).toEqual(["action"]);
+      expect(env.ran).toEqual([]);
+      expect(env.asked).toEqual([]);
+    }
+  });
+
+  test("the digest is over the key's 43 characters as delivered, not the 32 bytes they encode", async () => {
+    const env = setup();
+    env.stored.results = { reply_key_sha256: createHash("sha256").update(Buffer.from(env.client.replyKey, "base64url")).digest("hex") };
+    expect(await env.handler(env.payload)).toEqual({ ok: false, code: "REPLY_KEY_MISMATCH" });
+    expect(env.ran).toEqual([]);
+  });
+
+  test("keys anywhere else in the delivery are not read", async () => {
     const env = setup();
     const other = createReplyKey();
-    const answer = await env.handler({ ...env.payload, reply_key: other.replyKey, parameters: { ...env.stored.parameters, reply_key: other.replyKey }, execution: { reply_key: other.replyKey } });
+    const answer = await env.handler({ ...env.payload, parameters: { ...env.stored.parameters, reply_key: other.replyKey }, execution: { reply_key: other.replyKey }, results: { reply_key_sha256: replyKeyDigest(other.replyKey) } });
     expect(env.open(answer)).toEqual({ ok: true, data: ANSWER });
     expect(() => env.open(answer, other.privateKey)).toThrow();
   });
 
-  test("a failure's details are sealed to the stored key too", async () => {
+  test("a failure's details are sealed to the delivered key too", async () => {
     const env = setup("run-query", { granted: false });
-    const other = createReplyKey();
-    const answer = await env.handler({ ...env.payload, reply_key: other.replyKey });
+    const answer = await env.handler(env.payload);
     expect(env.open(answer)).toMatchObject({ ok: false, error: { code: "LINK_ACCESS_DENIED" } });
-    expect(() => env.open(answer, other.privateKey)).toThrow();
+    expect(() => env.open(answer, createReplyKey().privateKey)).toThrow();
   });
 
-  test("a digest over parameters with another key does not match the stored action: refused before anything runs", async () => {
+  test("a bound key no answer can be sealed to (a low-order point) is BAD_REQUEST, the code alone, before anything runs", async () => {
+    const zero = "A".repeat(43);
+    const env = setup("run-query", { action: { results: { reply_key_sha256: replyKeyDigest(zero) } } });
+    expect(await env.handler({ ...env.payload, reply_key: zero })).toEqual({ ok: false, code: "BAD_REQUEST" });
+    expect(env.asked).toEqual([]);
+    expect(env.ran).toEqual([]);
+  });
+
+  test("a digest over the parameters plus a key is not the stored action's: refused before anything runs", async () => {
     const env = setup();
-    const other = createReplyKey();
-    const answer = await env.handler({ ...env.payload, parameters_digest: parametersDigest({ ...env.stored.parameters, reply_key: other.replyKey }) });
+    const answer = await env.handler({ ...env.payload, parameters_digest: parametersDigest({ ...env.stored.parameters, reply_key: env.client.replyKey }) });
     expect(answer).toEqual({ ok: false, code: "PARAMETERS_MISMATCH" });
     expect(env.ran).toEqual([]);
   });
@@ -210,7 +291,7 @@ describe("refusals while verifying: the code alone; nothing runs and nothing is 
   });
 
   test("parameters other than the ones the execution was asked with", async () => {
-    const parameters = (changes: Record<string, unknown>) => ({ sql: SQL, limit: 50, reply_key: createReplyKey().replyKey, ...changes });
+    const parameters = (changes: Record<string, unknown>) => ({ sql: SQL, limit: 50, ...changes });
     for (const [name, digest] of [
       ["another statement", parametersDigest(parameters({ sql: "select 2" }))],
       ["another limit", parametersDigest(parameters({ limit: 1000 }))],
@@ -256,14 +337,20 @@ describe("refusals while verifying: the code alone; nothing runs and nothing is 
     }
   });
 
-  test("stored parameters the read does not accept, or a reply key no answer can be sealed to", async () => {
-    for (const parameters of [{ sql: SQL, limit: 50 }, { sql: SQL, limit: 50, reply_key: "short" }, { sql: SQL, limit: 50, reply_key: "A".repeat(43) }, { sql: "", limit: 50, reply_key: createReplyKey().replyKey }]) {
-      const { answer } = await refused("run-query", { action: { parameters } });
-      expect(answer).toEqual({ ok: false, code: "BAD_REQUEST" });
+  test("stored parameters the read does not accept, a reply key among them included", async () => {
+    for (const [slug, parameters] of [
+      ["run-query", { sql: SQL, limit: 50, reply_key: createReplyKey().replyKey }],
+      ["run-query", { sql: "", limit: 50 }],
+      ["run-query", { sql: SQL, limit: 0 }],
+      ["run-query", { limit: 50 }],
+      ["describe-database", { reply_key: createReplyKey().replyKey }],
+    ] as Array<[Slug, Record<string, unknown>]>) {
+      const { answer } = await refused(slug, { action: { parameters } });
+      expect([slug, JSON.stringify(parameters).slice(0, 40), answer]).toEqual([slug, JSON.stringify(parameters).slice(0, 40), { ok: false, code: "BAD_REQUEST" }]);
     }
   });
 
-  test("a delivery with a malformed id, link, slug, requester or digest is refused without a call", async () => {
+  test("a delivery with a malformed id, link, slug, requester, digest or reply key is refused without a call", async () => {
     for (const broken of [
       { id: "../x" },
       { id: 7 },
@@ -276,6 +363,13 @@ describe("refusals while verifying: the code alone; nothing runs and nothing is 
       { parameters_digest: undefined },
       { parameters_digest: "ABC" },
       { parameters_digest: "F".repeat(64) },
+      { reply_key: undefined },
+      { reply_key: null },
+      { reply_key: "" },
+      { reply_key: 7 },
+      { reply_key: "short" },
+      { reply_key: `${"A".repeat(43)}=` },
+      { reply_key: `${"A".repeat(42)}+` },
     ]) {
       const env = setup();
       expect(await env.handler({ ...env.payload, ...broken })).toEqual({ ok: false, code: "BAD_REQUEST" });
@@ -298,7 +392,7 @@ describe("after verifying: the code in clear, the details sealed", () => {
   });
 
   test("a write is refused with the code the plugin offers run-statement for", async () => {
-    const env = setup("run-query", { action: { parameters: { sql: "insert into customers (id) values (1)", limit: 50, reply_key: createReplyKey().replyKey } } });
+    const env = setup("run-query", { action: { parameters: { sql: "insert into customers (id) values (1)", limit: 50 } } });
     const answer = await env.handler(env.payload);
     expect(answer.code).toBe("WRITE_STATEMENT");
     expect(env.ran).toEqual([]);
@@ -329,15 +423,16 @@ describe("after verifying: the code in clear, the details sealed", () => {
 });
 
 describe("what leaves the worker", () => {
-  test("the log and the clear code never hold the statement, the rows, the database's words, the reply key, the digest or the password", async () => {
+  test("the log and the clear code never hold the statement, the rows, the database's words, the reply key, the digests or the password", async () => {
     const clear: string[] = [];
-    for (const options of [{}, { fail: new QueryError(`${DB_WORDS} ${PASSWORD}`, 400, "QUERY_FAILED") }, { granted: false }, { notification: { parameters_digest: parametersDigest({ sql: "select 2" }) } }] as Options[]) {
+    const other = createReplyKey().replyKey;
+    for (const options of [{}, { fail: new QueryError(`${DB_WORDS} ${PASSWORD}`, 400, "QUERY_FAILED") }, { granted: false }, { notification: { parameters_digest: parametersDigest({ sql: "select 2" }) } }, { notification: { reply_key: other } }] as Options[]) {
       const env = setup("run-query", options);
       const answer = await env.handler(env.payload);
       clear.push(JSON.stringify({ ok: answer.ok, code: answer.code }), ...env.logged);
       expect(JSON.stringify(answer)).not.toContain(PASSWORD);
       expect(env.logged.join("\n")).toContain("[sql-browser]");
-      for (const word of [env.client.replyKey, String(env.payload.parameters_digest)]) expect(env.logged.join("\n")).not.toContain(word);
+      for (const word of [env.client.replyKey, other, replyKeyDigest(env.client.replyKey), replyKeyDigest(other), String(env.payload.parameters_digest)]) expect(env.logged.join("\n")).not.toContain(word);
     }
     for (const word of ["needle-0001", "marker_table", ROW_VALUE, PASSWORD]) expect(clear.join("\n")).not.toContain(word);
   });
@@ -368,9 +463,13 @@ describe("the pieces", () => {
     expect(parametersDigest({ limit: 200, sql: "select 1" })).toBe(parametersDigest({ sql: "select 1", limit: 200 }));
   });
 
+  test("the reply key digest is sha256 of the key's 43 characters, in lowercase hex", () => {
+    expect(replyKeyDigest("e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM")).toBe("68f5107599af0a2b77c91b3a36db3a55af80fd5e08944aa7857d0acb2f0c4f87");
+  });
+
   test("which payloads are executions; every code this worker answers is one service-api accepts", () => {
     expect(isEphemeralPayload({ action: EXECUTE_ACTION })).toBe(true);
     for (const action of ["service:action:create", "service:action:update", undefined]) expect(isEphemeralPayload({ action, specification: { slug: "run-query" } })).toBe(false);
-    for (const code of ["ACTION_NOT_IN_PROGRESS", "NOT_ACTION_CREATOR", "PARAMETERS_MISMATCH", "NOT_A_READ_ACTION", "ACTION_NOT_EPHEMERAL", "EXECUTION_EXPIRED", "LINK_NOT_READY", "ALREADY_TAKEN", "QUERY_FAILED", "WRITE_STATEMENT", "DESTRUCTIVE_STATEMENT", "RESULT_TOO_LARGE", "WORKER"]) expect(WIRE_CODE.test(code)).toBe(true);
+    for (const code of ["ACTION_NOT_IN_PROGRESS", "NOT_ACTION_CREATOR", "PARAMETERS_MISMATCH", "REPLY_KEY_MISMATCH", "NOT_A_READ_ACTION", "ACTION_NOT_EPHEMERAL", "EXECUTION_EXPIRED", "LINK_NOT_READY", "ALREADY_TAKEN", "QUERY_FAILED", "WRITE_STATEMENT", "DESTRUCTIVE_STATEMENT", "RESULT_TOO_LARGE", "WORKER"]) expect(WIRE_CODE.test(code)).toBe(true);
   });
 });

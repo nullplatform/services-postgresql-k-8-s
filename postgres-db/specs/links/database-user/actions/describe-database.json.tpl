@@ -12,26 +12,12 @@
     "schema": {
       "type": "object",
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "required": [
-        "reply_key"
-      ],
+      "required": [],
       "uiSchema": {
         "type": "VerticalLayout",
-        "elements": [
-          {
-            "type": "Control",
-            "scope": "#/properties/reply_key"
-          }
-        ]
+        "elements": []
       },
-      "properties": {
-        "reply_key": {
-          "type": "string",
-          "title": "Reply key",
-          "pattern": "^[A-Za-z0-9_-]{43}$",
-          "description": "The X25519 public key (base64url, no padding) the explorer made for this one action: the result is sealed to it. A public key, not a secret."
-        }
-      },
+      "properties": {},
       "additionalProperties": false
     },
     "values": {}

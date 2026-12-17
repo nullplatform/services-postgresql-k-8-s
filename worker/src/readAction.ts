@@ -38,7 +38,7 @@ import type { DatabaseConnection, ResolveConnection } from "./connection";
 import { type Link, type LinkActionReport, type Platform, PlatformError } from "./platform";
 import { codeOf, logText } from "./logText";
 import { type Database, type QueryResult, QueryError, redact } from "./postgres";
-import { CommandError, READ_ACTIONS, type ReadActionSlug, type ReadParameters, isEphemeral, parseReadParameters } from "./protocol";
+import { CommandError, type QueryParameters, READ_ACTIONS, type ReadActionSlug, type ReadParameters, isEphemeral, parseReadParameters } from "./protocol";
 import { SEALED_MAX_BYTES, type Sealed, type SealedPayload, checkReplyKey, seal } from "./seal";
 
 /** What the user who created the action must hold at the link's NRN, per read. */
@@ -124,7 +124,7 @@ const writeRefused = (kind: "write" | "destructive", verb: string | null, reason
     ? new QueryError(`this statement writes (${verb}): run it as the link's run-statement action with kind "write"`, 409, "WRITE_STATEMENT")
     : new QueryError(`this statement changes or removes data, or acts on the server (${reasons.join(", ") || verb}): run it as the link's run-statement action with kind "destructive"`, 409, "DESTRUCTIVE_STATEMENT");
 
-export async function runOnDatabase(database: Database, { slug, parameters }: Pick<Verified, "slug" | "parameters">, connection: DatabaseConnection): Promise<unknown> {
+export async function runOnDatabase(database: Database, { slug, parameters }: { slug: ReadActionSlug; parameters: QueryParameters }, connection: DatabaseConnection): Promise<unknown> {
   if (slug === "describe-database") return database.describe(connection);
   const sql = parameters.sql!;
   const { kind, verb, reasons } = classify(sql);

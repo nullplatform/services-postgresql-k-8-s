@@ -34,18 +34,20 @@
  * - approvals: every action is created `pending` and delivered at once (no `pending_create`).
  *
  * Ephemeral actions (a specification with `annotations.execution: "ephemeral"`: the two reads) are
- * created `pending` with no notification. `POST …/execute` (no body) by the creator moves the action
- * `pending → in_progress`, delivers its identifiers to the worker synchronously (never its
- * parameters), ends it `success` or `failed` without results, and answers `{ status, result }` with
- * the worker's answer, stored nowhere. UNVERIFIED: the execute endpoint follows the contract service-api
- * is being given (status codes and context fields), not its code. Not modeled: approvals, parameter
- * masking for other readers.
+ * created `pending` with no notification and no reply key. `POST …/execute` with `{ reply_key }` by
+ * the creator moves the action `pending → in_progress` and, in the same step, stores
+ * `results.reply_key_sha256` (which binds the reply key to the action); it delivers the action's
+ * identifiers and the reply key to the worker synchronously (never its parameters), ends the action
+ * `success` or `failed` with nothing more in its results, and answers `{ status, result }` with the
+ * worker's answer, stored nowhere. UNVERIFIED: the execute endpoint follows the contract service-api
+ * is being given (status codes, body and context fields), not its code. Not modeled: approvals,
+ * parameter masking for other readers.
  */
 import Ajv, { type ValidateFunction } from "ajv";
 import { type Spawn, startPluginProcess } from "@nullplatform/plugin/testing";
 import { randomUUID } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
-import { parametersDigest } from "../src/digest";
+import { parametersDigest, replyKeyDigest } from "../src/digest";
 import { join } from "node:path";
 import { actionsDir, DEV_DATABASE_URL, devDatabaseUrl, root } from "./database-url";
 
@@ -333,14 +335,20 @@ function acceptedAnswer(answer: unknown): answer is { ok: boolean; code?: string
   return Object.keys(answer).every((key) => ["ok", "code", "sealed"].includes(key)) && (answer.sealed === undefined || sealedOk(answer.sealed));
 }
 const executeError = (status: number, code: string, error: string, message: string) => new HttpError(status, code, error, message);
+/** The execute call's body, as the contract gives its route schema: the reply key alone, an X25519 public key in base64url. */
+const executeBody = ajv.compile({ type: "object", required: ["reply_key"], additionalProperties: false, properties: { reply_key: { type: "string", pattern: "^[A-Za-z0-9_-]{43}$" } } });
 
 /**
- * `POST /link/:linkId/action/:id/execute`, as the contract gives it: an ephemeral action, by its
- * creator, executed once. The action moves `pending → in_progress` (the losing caller gets 409), the
- * worker gets the action's identifiers, and the action ends `success` or `failed` whatever happens,
- * its answer handed back here and nowhere else.
+ * `POST /link/:linkId/action/:id/execute` `{ reply_key }`, as the contract gives it: an ephemeral
+ * action, by its creator, executed once. A body without a well-formed key is refused before anything
+ * is read or written. The action moves `pending → in_progress` (the losing caller gets 409) with
+ * `results.reply_key_sha256` stored in the same step, the worker gets the action's identifiers and
+ * the reply key, and the action ends `success` or `failed` whatever happens, its answer handed back
+ * here and nowhere else.
  */
-async function executeAction(worker: Awaited<ReturnType<typeof startPluginProcess>>, linkId: string, actionId: string): Promise<Response> {
+async function executeAction(worker: Awaited<ReturnType<typeof startPluginProcess>>, linkId: string, actionId: string, body: Record<string, unknown>): Promise<Response> {
+  if (!executeBody(body)) throw servicesError.validation(`body ${ajv.errorsText(executeBody.errors, { dataVar: "" })}`);
+  const replyKey = body.reply_key as string;
   const target = linkOf(linkId);
   if (!actionAccess(target.entity_nrn)) throw servicesError.authorization();
   const action = actionOf(linkId, actionId);
@@ -349,8 +357,9 @@ async function executeAction(worker: Awaited<ReturnType<typeof startPluginProces
   if (action.created_by !== USER_ID) throw executeError(403, "NOT_ACTION_CREATOR", "Forbidden", "only the creator of an ephemeral action can execute it");
   if (action.status !== "pending") throw executeError(409, "ACTION_NOT_PENDING", "Conflict", `action ${actionId} is ${action.status}`);
   const started = new Date();
-  // The conditional update: this process is single-threaded, so the first caller to get here wins.
-  Object.assign(action, { status: "in_progress", updated_at: started.toISOString() });
+  // The conditional update: this process is single-threaded, so the first caller to get here wins,
+  // and its reply key is the one bound to the action.
+  Object.assign(action, { status: "in_progress", results: { reply_key_sha256: replyKeyDigest(replyKey) }, updated_at: started.toISOString() });
   const end = (status: "success" | "failed") => Object.assign(action, { status, updated_at: new Date().toISOString() });
   const timeoutMs = spec.annotations?.timeout_ms ?? 20000;
   const delivery = {
@@ -362,6 +371,7 @@ async function executeAction(worker: Awaited<ReturnType<typeof startPluginProces
       created_by: action.created_by,
       requested_by: USER_ID,
       parameters_digest: parametersDigest(action.parameters),
+      reply_key: replyKey,
       specification: { id: spec.id, slug: spec.slug },
       link: { id: target.id, entity_nrn: target.entity_nrn, specification: { id: LINK_SPECIFICATION_ID, slug: "database-user" } },
       service: { id: SERVICE_ID, specification: { slug: "postgres-db" } },
@@ -432,7 +442,7 @@ async function route(worker: Awaited<ReturnType<typeof startPluginProcess>>, req
     return Response.json({ id: Number(match[1]), name: application.name, slug: application.name, status: "active", nrn: applicationNrn(match[1]!) });
   }
   if ((match = is("POST", /^\/link\/([^/]+)\/action$/))) return createAction(worker, decodeURIComponent(match[1]!), await bodyOf(request));
-  if ((match = is("POST", /^\/link\/([^/]+)\/action\/([^/]+)\/execute$/))) return executeAction(worker, decodeURIComponent(match[1]!), decodeURIComponent(match[2]!));
+  if ((match = is("POST", /^\/link\/([^/]+)\/action\/([^/]+)\/execute$/))) return executeAction(worker, decodeURIComponent(match[1]!), decodeURIComponent(match[2]!), await bodyOf(request));
 
   // ---- asked by both ----
   if ((match = is("GET", /^\/link_specification\/([^/]+)\/action_specification$/))) {
