@@ -32,9 +32,9 @@ locals {
     behavior    = "gate"
     severity    = "critical"
     title       = "UPDATE and DELETE are limited by a WHERE"
-    description = "Checked on its own: an UPDATE or DELETE without a WHERE touches every row of the table."
+    description = "An UPDATE or DELETE without a WHERE touches every row of the table. This is a hint read from the statement's text: it looks for UPDATE or DELETE anywhere in the statement, and for the word WHERE. A WHERE inside a comment or a string also counts."
     applies_when = merge(local.destructive_statement, {
-      "action.parameters.sql" = { "$regex" = "^\\s*(update|delete)\\b", "$options" = "i" }
+      "action.parameters.sql" = { "$regex" = "\\b(update|delete)\\b", "$options" = "i" }
     })
     query = {
       "action.parameters.sql" = { "$regex" = "\\bwhere\\b", "$options" = "i" }

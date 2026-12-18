@@ -76,15 +76,46 @@ run "where_clause_checks_update_and_delete" {
       behavior    = "gate"
       severity    = "critical"
       title       = "UPDATE and DELETE are limited by a WHERE"
-      description = "Checked on its own: an UPDATE or DELETE without a WHERE touches every row of the table."
+      description = "An UPDATE or DELETE without a WHERE touches every row of the table. This is a hint read from the statement's text: it looks for UPDATE or DELETE anywhere in the statement, and for the word WHERE. A WHERE inside a comment or a string also counts."
       applies_when = {
         "action_specification.slug" = "run-statement"
         "action.parameters.kind"    = "destructive"
-        "action.parameters.sql"     = { "$regex" = "^\\s*(update|delete)\\b", "$options" = "i" }
+        "action.parameters.sql"     = { "$regex" = "\\b(update|delete)\\b", "$options" = "i" }
       }
       query = { "action.parameters.sql" = { "$regex" = "\\bwhere\\b", "$options" = "i" } }
     }
-    error_message = "sql_where_clause applies to a statement that starts with UPDATE or DELETE and passes when it has a WHERE"
+    error_message = "sql_where_clause applies to a statement with UPDATE or DELETE anywhere and passes when it has a WHERE"
+  }
+}
+
+# The samples run the item's patterns with tofu's regex, with the "i" option as (?i). The patterns
+# use only word boundaries, a group and an alternation.
+run "where_clause_reads_the_words_anywhere" {
+  command = plan
+
+  assert {
+    condition = alltrue([
+      for sql in [
+        "  update accounts set active = false",
+        "-- cleanup\nDELETE FROM sessions",
+        "WITH old AS (SELECT id FROM sessions) DELETE FROM sessions USING old",
+      ] : length(regexall("(?i)${one([for item in output.checklist_items : item.applies_when["action.parameters.sql"]["$regex"] if item.id == "sql_where_clause"])}", sql)) > 0
+    ])
+    error_message = "sql_where_clause applies to an UPDATE or DELETE after a comment or a WITH"
+  }
+  assert {
+    condition = alltrue([
+      for sql in ["DROP TABLE updated_rows", "TRUNCATE deleted_rows"] :
+      length(regexall("(?i)${one([for item in output.checklist_items : item.applies_when["action.parameters.sql"]["$regex"] if item.id == "sql_where_clause"])}", sql)) == 0
+    ])
+    error_message = "sql_where_clause does not apply to a word that only starts with update or delete"
+  }
+  assert {
+    condition = [
+      for sql in ["DELETE FROM sessions WHERE id = 1", "DELETE FROM sessions -- where", "DELETE FROM sessions", "DELETE FROM somewhere"] :
+      length(regexall("(?i)${one([for item in output.checklist_items : item.query["action.parameters.sql"]["$regex"] if item.id == "sql_where_clause"])}", sql)) > 0
+    ] == [true, true, false, false]
+    error_message = "sql_where_clause passes on the word WHERE, also inside a comment, and not on a word that ends in where"
   }
 }
 

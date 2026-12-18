@@ -158,7 +158,7 @@ Every item applies only to `run-statement` with `kind` `destructive`. The worker
 
 | Item | What it asks |
 |---|---|
-| `sql_where_clause` | An `UPDATE` or `DELETE` has a `WHERE` (condition gate, checked on its own; applies to statements that start with `UPDATE` or `DELETE`) |
+| `sql_where_clause` | An `UPDATE` or `DELETE` has a `WHERE` (condition gate, a hint read from the statement's text: it applies when `UPDATE` or `DELETE` appears anywhere in the statement, and passes on the word `WHERE`, also inside a comment or a string) |
 | `sql_change_ticket` | The change ticket and the reason for the change (manual gate with inputs) |
 | `sql_recovery_plan` | Where the backup is, how to undo the change, or why losing the data is acceptable (manual gate, comment required) |
 
