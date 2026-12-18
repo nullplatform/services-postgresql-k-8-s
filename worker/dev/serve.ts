@@ -48,6 +48,7 @@ import { type Spawn, startPluginProcess } from "@nullplatform/plugin/testing";
 import { randomUUID } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { parametersDigest, replyKeyDigest } from "../src/digest";
+import { configuredPermissions } from "../src/permissions";
 import { ephemeralTimeoutMs } from "../src/protocol";
 import { join } from "node:path";
 import { actionsDir, DEV_DATABASE_URL, devDatabaseUrl, root } from "./database-url";
@@ -81,11 +82,15 @@ const APPLICATIONS: Record<string, { name: string; access: boolean }> = {
   "57": { name: "reporting-jobs", access: true },
   "99": { name: "invoices-api", access: false },
 };
-/** Where the user holds each permission the worker asks for: at the NRN and everything under it. */
+/**
+ * Where the user holds each permission the worker asks for: at the NRN and everything under it. The
+ * names are the worker's (SQL_BROWSER_PERMISSION_READ and _WRITE reach it from here).
+ */
+const PERMISSIONS = configuredPermissions(process.env);
 const GRANTS: Record<string, string[]> = {
-  "service:link:read": [applicationNrn("42")],
+  [PERMISSIONS.read]: [applicationNrn("42")],
   // run-statement asks for both; only checkout-db's application lets the user write.
-  "service:link:write": [applicationNrn("42")],
+  [PERMISSIONS.write]: [applicationNrn("42")],
 };
 
 interface Link {
@@ -115,11 +120,11 @@ const link = (id: string, name: string, status: string, entityNrn: string, dimen
 });
 /** A link's fields as service-api returns them: one link per state the explorer tells apart. */
 const LINKS: Link[] = [
-  // Queryable: active, on an application the user reaches, with `service:link:read`.
+  // Queryable: active, on an application the user reaches, with the read permission.
   link("0a6f2c1e-58c3-4f0b-9d57-1b1f6f3a4c01", "checkout-db", "active", applicationNrn("42")),
   // Not active: service-api refuses its actions ("Only active links can execute custom actions").
   link("0a6f2c1e-58c3-4f0b-9d57-1b1f6f3a4c02", "billing-db", "creating", applicationNrn("42")),
-  // On a scope of another application the user reaches, without `service:link:read`: the worker refuses (LINK_ACCESS_DENIED).
+  // On a scope of another application the user reaches, without the read permission: the worker refuses (LINK_ACCESS_DENIED).
   link("0a6f2c1e-58c3-4f0b-9d57-1b1f6f3a4c03", "reporting-read", "active", `${applicationNrn("57")}:scope=9`, { environment: "production" }),
   // On an application the user does not reach: service-api refuses to create its actions (403).
   link("0a6f2c1e-58c3-4f0b-9d57-1b1f6f3a4c04", "invoices-db", "active", applicationNrn("99")),

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { DatabaseConnection } from "../src/connection";
+import { DEFAULT_PERMISSIONS, type LinkPermissions, configuredPermissions } from "../src/permissions";
 import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError } from "../src/platform";
 import { type Database, type DatabaseDescription, QueryError, type QueryResult, type TransactionMode } from "../src/postgres";
 import { LINK_PERMISSION, createReadActionHandler, fitRows, isReadActionPayload } from "../src/readAction";
@@ -43,6 +44,8 @@ interface Options {
   /** Runs while the database works: another run taking the action in the meantime. */
   during?: (stored: LinkAction) => void;
   sealMaxBytes?: number;
+  /** The permission names the worker is configured with; DEFAULT_PERMISSIONS when not set. */
+  permissions?: LinkPermissions;
 }
 
 function setup(action: Partial<LinkAction> & { parameters?: Record<string, unknown> | null } = {}, options: Options = {}) {
@@ -84,7 +87,7 @@ function setup(action: Partial<LinkAction> & { parameters?: Record<string, unkno
     },
   };
   const logged: string[] = [];
-  const handler = createReadActionHandler({ platform, database, resolveConnection: async () => CONNECTION, log: (text) => void logged.push(text), ...(options.sealMaxBytes ? { sealMaxBytes: options.sealMaxBytes } : {}) });
+  const handler = createReadActionHandler({ platform, database, resolveConnection: async () => CONNECTION, permissions: options.permissions ?? DEFAULT_PERMISSIONS, log: (text) => void logged.push(text), ...(options.sealMaxBytes ? { sealMaxBytes: options.sealMaxBytes } : {}) });
   // The envelope names the action; its parameters are not what runs (service-api's are).
   const payload = { id: "act-1", action: "service:action:create", specification: { id: stored.specification_id, slug }, link: { id: "lnk-1" }, parameters: { sql: "select 'from the notification'", reply_key: "from-the-notification" } };
   const open = (): SealedPayload => openSealed(stored.results!.sealed as Sealed, client.privateKey, "act-1");
@@ -105,8 +108,9 @@ describe("read actions: matching", () => {
     expect(isReadActionPayload({ id: "a", slug: "run-query", specification: { slug: "sql_browser" }, action: "catalog:action:create" })).toBe(false);
   });
 
-  test("each read asks for service:link:read", () => {
-    expect(LINK_PERMISSION).toEqual({ "describe-database": "service:link:read", "run-query": "service:link:read" });
+  test("each read asks for the read permission: service:link:read unless configured", () => {
+    expect(LINK_PERMISSION).toEqual({ "describe-database": "read", "run-query": "read" });
+    expect(DEFAULT_PERMISSIONS.read).toBe("service:link:read");
   });
 });
 
@@ -255,6 +259,19 @@ describe("read actions: refused or failed after the claim", () => {
     expect(JSON.stringify({ results: { ...stored.results, sealed: undefined }, messages: reports.flatMap((report) => report.messages ?? []) })).not.toContain("may not");
   });
 
+  test("with SQL_BROWSER_PERMISSION_READ set, both reads ask for that name instead, and a creator without it is refused naming it", async () => {
+    const permissions = configuredPermissions({ SQL_BROWSER_PERMISSION_READ: "example:explorer:read" });
+    for (const specification_id of ["as-query", "as-describe"]) {
+      const { handler, payload, asked } = setup({ specification_id }, { permissions });
+      expect((await handler(payload)).status).toBe("success");
+      expect(asked).toEqual([{ user: "user-7", permission: "example:explorer:read", nrn: NRN }]);
+    }
+    const { handler, payload, ran, open } = setup({}, { permissions, granted: false });
+    expect(await handler(payload)).toMatchObject({ status: "failed", code: "LINK_ACCESS_DENIED" });
+    expect(ran).toEqual([]);
+    expect(open()).toEqual({ ok: false, error: { status: 403, code: "LINK_ACCESS_DENIED", message: "user user-7 may not run-query on link lnk-1: it needs example:explorer:read on the link" } });
+  });
+
   test("a permission check that cannot be made fails the action, nothing run", async () => {
     const { handler, payload, stored, ran, open } = setup({}, { granted: new Error("authz is down") });
     expect(await handler(payload)).toMatchObject({ status: "failed", code: "PERMISSION_CHECK_FAILED" });
@@ -393,7 +410,7 @@ describe("read actions: one run reports", () => {
       },
     } as unknown as Platform;
     const database: Database = { describe: async () => DESCRIPTION, query: async () => ANSWER };
-    const handler = createReadActionHandler({ platform, database, resolveConnection: async () => CONNECTION, log: () => {}, reportRetryMs: [0, 0, 0] });
+    const handler = createReadActionHandler({ platform, database, resolveConnection: async () => CONNECTION, permissions: DEFAULT_PERMISSIONS, log: () => {}, reportRetryMs: [0, 0, 0] });
     expect(await handler(api.payload)).toMatchObject({ status: "failed", code: "REPORT_FAILED" });
     // The claim, four tries of the result, then REPORT_FAILED.
     expect(calls).toBe(6);
@@ -422,7 +439,7 @@ describe("read actions: the read-back before the report", () => {
       },
     } as unknown as Platform;
     const database: Database = { describe: async () => DESCRIPTION, query: async () => ANSWER };
-    const handler = createReadActionHandler({ platform, database, resolveConnection: async () => CONNECTION, log: () => {}, reportRetryMs: [0, 0, 0] });
+    const handler = createReadActionHandler({ platform, database, resolveConnection: async () => CONNECTION, permissions: DEFAULT_PERMISSIONS, log: () => {}, reportRetryMs: [0, 0, 0] });
     return { ...api, handler, reads: () => reads };
   }
 
@@ -461,7 +478,7 @@ describe("read actions: the final report's retries", () => {
       },
     } as unknown as Platform;
     const database: Database = { describe: async () => DESCRIPTION, query: async () => ANSWER };
-    const handler = createReadActionHandler({ platform, database, resolveConnection: async () => CONNECTION, log: () => {}, reportRetryMs: [0, 0, 0] });
+    const handler = createReadActionHandler({ platform, database, resolveConnection: async () => CONNECTION, permissions: DEFAULT_PERMISSIONS, log: () => {}, reportRetryMs: [0, 0, 0] });
     return { ...api, handler, tries: () => tries };
   }
 

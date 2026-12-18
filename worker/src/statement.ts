@@ -12,7 +12,7 @@
  * relies on it ("checklist when kind is destructive") cannot be dodged by declaring `write`.
  *
  * service-api lets anyone with `service:action:create` on the link create the action, so the worker
- * asks for the link permissions itself (STATEMENT_PERMISSIONS), for the user who created it. It then
+ * asks for the permissions itself (STATEMENT_PERMISSIONS), for the user who created it. It then
  * claims the action on service-api before running it (see claim()), and reports on the action itself
  * (`in_progress`, then `success` or `failed` with results), the way `np link action update` does for
  * a bash workflow. The results are kept on the action, where anyone who can read the link's actions
@@ -24,6 +24,7 @@ import type { ResolveConnection } from "./connection";
 import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError, REPORT_RETRY_MS } from "./platform";
 import { type Database, QueryError, redact } from "./postgres";
 import { logText } from "./logText";
+import type { LinkPermissions } from "./permissions";
 import { CommandError, SQL_MAX, isEphemeral } from "./protocol";
 
 export const STATEMENT_ACTION = "run-statement";
@@ -32,13 +33,13 @@ export type StatementKind = (typeof STATEMENT_KINDS)[number];
 /** Rows of a statement's answer (`RETURNING`) the worker reads whole; the rest are read and dropped, so the statement runs to its end. None is kept on the action. */
 export const STATEMENT_RESULT_ROWS = 50;
 /**
- * What the user who created the action must hold at the link's NRN. A statement commits on the
- * link's database, so it writes through the link (what the S3 browser asks `service:link:write`
- * for), and it can answer with rows (`RETURNING`), which is what run-query asks
- * `service:link:read` for. service-api checks neither: creating a link action needs only
- * `service:action:create` (`POST /link/{id}/action`).
+ * Which configured permissions (permissions.ts) the user who created the action must hold at the
+ * link's NRN, every one of them. A statement commits on the link's database, so it writes through
+ * the link (`write`: `service:link:write` by default, what the S3 browser asks for), and it can
+ * answer with rows (`RETURNING`), which is what run-query asks `read` for. service-api checks
+ * neither: creating a link action needs only `service:action:create` (`POST /link/{id}/action`).
  */
-export const STATEMENT_PERMISSIONS = ["service:link:read", "service:link:write"] as const;
+export const STATEMENT_PERMISSIONS = ["read", "write"] as const satisfies ReadonlyArray<keyof LinkPermissions>;
 /** How long a claim is left to settle before it is read back; see claim(). */
 export const CLAIM_SETTLE_MS = 1_000;
 
@@ -111,10 +112,10 @@ async function verify(platform: Platform, linkId: string, actionId: string): Pro
  * The user who created the action holds every STATEMENT_PERMISSIONS at the link's own NRN (the
  * same `/authz` check readAction.ts makes for run-query). A check that cannot be made refuses.
  */
-async function checkPermissions(platform: Platform, linkId: string, { link, createdBy }: Verified): Promise<void> {
+async function checkPermissions(platform: Platform, permissions: LinkPermissions, linkId: string, { link, createdBy }: Verified): Promise<void> {
   if (typeof link.entity_nrn !== "string" || !link.entity_nrn) throw new CommandError(`link ${linkId} has no NRN to check permissions at`, 403, "STATEMENT_ACCESS_DENIED");
   const missing: string[] = [];
-  for (const permission of STATEMENT_PERMISSIONS) {
+  for (const permission of STATEMENT_PERMISSIONS.map((key) => permissions[key])) {
     let granted: boolean;
     try {
       granted = await platform.isActionGranted(createdBy, permission, link.entity_nrn);
@@ -222,6 +223,8 @@ export interface StatementOptions {
   platform: Platform;
   database: Database;
   resolveConnection: ResolveConnection;
+  /** What the creator is asked for (permissions.ts). */
+  permissions: LinkPermissions;
   log?: (text: string) => void;
   /** How long a claim settles before it is read back (CLAIM_SETTLE_MS); the tests use 0. */
   claimSettleMs?: number;
@@ -229,7 +232,7 @@ export interface StatementOptions {
   reportRetryMs?: readonly number[];
 }
 
-export function createStatementHandler({ platform, database, resolveConnection, log = (text: string) => console.error(text), claimSettleMs = CLAIM_SETTLE_MS, reportRetryMs = REPORT_RETRY_MS }: StatementOptions): StatementHandler {
+export function createStatementHandler({ platform, database, resolveConnection, permissions, log = (text: string) => console.error(text), claimSettleMs = CLAIM_SETTLE_MS, reportRetryMs = REPORT_RETRY_MS }: StatementOptions): StatementHandler {
   // In this process, an action id is taken before the first await: a second delivery while the
   // first is being checked finds it taken. Released when the action is left alone, kept once it ran.
   const claimed = new Set<string>();
@@ -272,7 +275,7 @@ export function createStatementHandler({ platform, database, resolveConnection, 
     try {
       // Before anything touches the database. Checked after the claim, so only the run that holds
       // the action reports on it (a failed check here must not overwrite another run's result).
-      await checkPermissions(platform, linkId, verified);
+      await checkPermissions(platform, permissions, linkId, verified);
       const connection = await resolveConnection(verified.link);
       secrets.push(connection.password);
       const result = await database.query(connection, verified.sql, STATEMENT_RESULT_ROWS, verified.runAs);

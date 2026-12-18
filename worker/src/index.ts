@@ -13,6 +13,7 @@ import { main } from "@nullplatform/plugin";
 import { type Mirror, bridgeConfigOf } from "./bridge";
 import { ConnectionConfigError, configuredResolver } from "./connection";
 import { type EphemeralReadHandler, createEphemeralReadHandler } from "./ephemeral";
+import { type LinkPermissions, PermissionConfigError, configuredPermissions } from "./permissions";
 import { createPlatform } from "./platform";
 import { createWorker, leaveAlone, leaveEphemeralAlone } from "./plugin";
 import { DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_MAX_CONCURRENT, DEFAULT_ROW_MAX_BYTES, DEFAULT_STATEMENT_TIMEOUT_MS, createPostgres } from "./postgres";
@@ -34,14 +35,16 @@ const list = (value: string | undefined, fallback: string) =>
 const serving = env.NP_AGENT_PLUGIN?.trim() === "np-agent-v1" || Boolean(env.NP_GRPC_LISTEN?.trim());
 const stderrOnly: Mirror = { stdout: (text) => void process.stderr.write(text), stderr: (text) => void process.stderr.write(text) };
 
-// A resolver setting this worker cannot use stops it here, before it takes a command. No setting at
-// all is not an error: this worker is then not the query explorer's.
+// A resolver or permission setting this worker cannot use stops it here, before it takes a command.
+// No resolver setting at all is not an error: this worker is then not the query explorer's.
 const platform = createPlatform({ apiUrl: env.NP_API_URL, apiKey: env.NP_API_KEY });
 let resolver: ReturnType<typeof configuredResolver>;
+let permissions: LinkPermissions;
 try {
   resolver = configuredResolver(env, platform);
+  permissions = configuredPermissions(env);
 } catch (error) {
-  if (!(error instanceof ConnectionConfigError)) throw error;
+  if (!(error instanceof ConnectionConfigError) && !(error instanceof PermissionConfigError)) throw error;
   console.error(`[sql-browser] refusing to start: ${error.message}`);
   process.exit(1);
 }
@@ -57,9 +60,9 @@ if (resolver) {
     rowMaxBytes: Number(env.SQL_BROWSER_ROW_MAX_BYTES ?? DEFAULT_ROW_MAX_BYTES),
     maxConcurrent: Number(env.SQL_BROWSER_MAX_CONCURRENT_REQUESTS ?? DEFAULT_MAX_CONCURRENT),
   });
-  read = createReadActionHandler({ platform, database, resolveConnection: resolver.resolve });
-  statement = createStatementHandler({ platform, database, resolveConnection: resolver.resolve });
-  ephemeral = createEphemeralReadHandler({ platform, database, resolveConnection: resolver.resolve });
+  read = createReadActionHandler({ platform, database, resolveConnection: resolver.resolve, permissions });
+  statement = createStatementHandler({ platform, database, resolveConnection: resolver.resolve, permissions });
+  ephemeral = createEphemeralReadHandler({ platform, database, resolveConnection: resolver.resolve, permissions });
 }
 
 const worker = createWorker({

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { DatabaseConnection } from "../src/connection";
+import { DEFAULT_PERMISSIONS, type LinkPermissions, configuredPermissions } from "../src/permissions";
 import type { Link, LinkAction, LinkActionReport, Platform } from "../src/platform";
 import { type Database, QueryError, type QueryResult, type TransactionMode } from "../src/postgres";
 import { createStatementHandler, isStatementPayload, STATEMENT_PERMISSIONS } from "../src/statement";
@@ -13,7 +14,9 @@ interface Options {
   link?: Link;
   fail?: Error;
   answer?: Partial<QueryResult>;
-  /** The permissions the action's creator holds; every one the worker asks for by default. */
+  /** The permission names the worker is configured with; DEFAULT_PERMISSIONS when not set. */
+  permissions?: LinkPermissions;
+  /** The permissions the action's creator holds; both the worker is configured with by default. */
   granted?: readonly string[] | Error;
 }
 
@@ -21,7 +24,7 @@ interface Options {
  * service-api as a fake that keeps one action: a PATCH merges results and replaces the status,
  * and every read returns what is stored then.
  */
-function fakeServiceApi(action: Partial<LinkAction>, { link = LINK, granted = STATEMENT_PERMISSIONS }: Options = {}) {
+function fakeServiceApi(action: Partial<LinkAction>, { link = LINK, permissions = DEFAULT_PERMISSIONS, granted = [permissions.read, permissions.write] }: Options = {}) {
   const stored: LinkAction = { id: "act-1", status: "pending", specification_id: "as-run", created_by: "user-7", results: {}, ...action };
   const reports: LinkActionReport[] = [];
   const asked: Array<{ user: string; permission: string; nrn: string }> = [];
@@ -60,7 +63,7 @@ function setup(action: Partial<LinkAction> & { parameters?: Record<string, unkno
   const api = fakeServiceApi(action, options);
   const { database, ran } = fakeDatabase(options);
   const logged: string[] = [];
-  const handler = createStatementHandler({ platform: api.platform, database, resolveConnection: async () => CONNECTION, log: (text) => void logged.push(text), claimSettleMs: 0, reportRetryMs: [0, 0, 0] });
+  const handler = createStatementHandler({ platform: api.platform, database, resolveConnection: async () => CONNECTION, permissions: options.permissions ?? DEFAULT_PERMISSIONS, log: (text) => void logged.push(text), claimSettleMs: 0, reportRetryMs: [0, 0, 0] });
   return { handler, payload: PAYLOAD, database, ran, logged, ...api };
 }
 
@@ -143,8 +146,20 @@ describe("run-statement", () => {
     test("are asked for the user service-api recorded, at the link's NRN, before anything runs", async () => {
       const { handler, payload, asked } = setup({ parameters: { sql: "insert into t values (1)", kind: "write" } });
       expect((await handler(payload)).status).toBe("success");
-      expect(asked).toEqual(STATEMENT_PERMISSIONS.map((permission) => ({ user: "user-7", permission, nrn: LINK.entity_nrn! })));
-      expect(STATEMENT_PERMISSIONS).toEqual(["service:link:read", "service:link:write"]);
+      expect(STATEMENT_PERMISSIONS).toEqual(["read", "write"]);
+      expect(asked).toEqual(["service:link:read", "service:link:write"].map((permission) => ({ user: "user-7", permission, nrn: LINK.entity_nrn! })));
+    });
+
+    test("with SQL_BROWSER_PERMISSION_READ and SQL_BROWSER_PERMISSION_WRITE set, both of those names are asked for instead", async () => {
+      const permissions = configuredPermissions({ SQL_BROWSER_PERMISSION_READ: "example:explorer:read", SQL_BROWSER_PERMISSION_WRITE: "example:explorer:write" });
+      const { handler, payload, asked } = setup({ parameters: { sql: "insert into t values (1)", kind: "write" } }, { permissions });
+      expect((await handler(payload)).status).toBe("success");
+      expect(asked).toEqual(["example:explorer:read", "example:explorer:write"].map((permission) => ({ user: "user-7", permission, nrn: LINK.entity_nrn! })));
+      // Holding the link's own permissions is then not enough.
+      const refused = setup({ parameters: { sql: "insert into t values (1)", kind: "write" } }, { permissions, granted: ["service:link:read", "service:link:write"] });
+      expect(await refused.handler(refused.payload)).toMatchObject({ status: "failed" });
+      expect(refused.ran).toEqual([]);
+      expect(refused.reports.at(-1)).toEqual(expect.objectContaining({ status: "failed", results: { error: { code: "STATEMENT_ACCESS_DENIED", message: expect.stringContaining("it needs example:explorer:read and example:explorer:write on the link") } } }));
     });
 
     test.each([
@@ -180,7 +195,7 @@ describe("run-statement", () => {
     test("two workers given the same pending action run it once", async () => {
       const api = fakeServiceApi({ parameters: { sql: "delete from t", kind: "destructive" } });
       const { database, ran } = fakeDatabase();
-      const worker = () => createStatementHandler({ platform: api.platform, database, resolveConnection: async () => CONNECTION, log: () => {}, claimSettleMs: 0 });
+      const worker = () => createStatementHandler({ platform: api.platform, database, resolveConnection: async () => CONNECTION, permissions: DEFAULT_PERMISSIONS, log: () => {}, claimSettleMs: 0 });
       const outcomes = await Promise.all([worker()(PAYLOAD), worker()(PAYLOAD)]);
       expect(outcomes.map((outcome) => outcome.status).sort()).toEqual(["ignored", "success"]);
       expect(ran).toHaveLength(1);
@@ -216,7 +231,7 @@ describe("run-statement", () => {
 
   describe("at most once", () => {
     /** A fresh worker on the same service-api: what a restart or another replica sees. */
-    const restarted = (api: ReturnType<typeof setup>) => createStatementHandler({ platform: api.platform, database: api.database, resolveConnection: async () => CONNECTION, log: () => {}, claimSettleMs: 0, reportRetryMs: [0, 0, 0] });
+    const restarted = (api: ReturnType<typeof setup>) => createStatementHandler({ platform: api.platform, database: api.database, resolveConnection: async () => CONNECTION, permissions: DEFAULT_PERMISSIONS, log: () => {}, claimSettleMs: 0, reportRetryMs: [0, 0, 0] });
 
     test("a statement that ran, set back to pending (its claim nulled or not): left alone with ACTION_ALREADY_RUN, as it is, committed once", async () => {
       for (const rearm of [{}, { claim: null }]) {

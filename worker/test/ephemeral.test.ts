@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import type { DatabaseConnection } from "../src/connection";
 import { parametersDigest, replyKeyDigest } from "../src/digest";
 import { ANSWER_MARGIN_MS, CLOCK_SKEW_MS, EXECUTE_ACTION, type EphemeralAnswer, WIRE_CODE, createEphemeralReadHandler, isEphemeralPayload } from "../src/ephemeral";
+import { DEFAULT_PERMISSIONS, type LinkPermissions, configuredPermissions } from "../src/permissions";
 import { type Link, type LinkAction, type Platform, PlatformError, type Specification } from "../src/platform";
 import { type Database, type DatabaseDescription, QueryError, type QueryResult, type TransactionMode, createPostgres } from "../src/postgres";
 import { EPHEMERAL_TIMEOUT_DEFAULT_MS } from "../src/protocol";
@@ -45,6 +46,8 @@ interface Options {
   /** Fields of the delivery that differ from the identifiers service-api sends for that action. */
   notification?: Record<string, unknown>;
   specs?: Specification[];
+  /** The permission names the worker is configured with; DEFAULT_PERMISSIONS when not set. */
+  permissions?: LinkPermissions;
   granted?: boolean;
   fail?: Error;
   /** A service-api read that fails: `action`, `link` or `specifications`. */
@@ -107,7 +110,7 @@ function setup(slug: Slug = "run-query", options: Options = {}) {
     return options.connection ?? CONNECTION;
   };
   const logged: string[] = [];
-  const deps = { platform, database, resolveConnection, log: (text: string) => void logged.push(text), ...(options.sealMaxBytes ? { sealMaxBytes: options.sealMaxBytes } : {}) };
+  const deps = { platform, database, resolveConnection, permissions: options.permissions ?? DEFAULT_PERMISSIONS, log: (text: string) => void logged.push(text), ...(options.sealMaxBytes ? { sealMaxBytes: options.sealMaxBytes } : {}) };
   const handler = createEphemeralReadHandler({ ...deps, now: options.now ?? (() => NOW) });
   const durable = createReadActionHandler(deps);
   const statement = createStatementHandler({ ...deps, claimSettleMs: 0, reportRetryMs: [0, 0, 0] });
@@ -411,6 +414,20 @@ describe("after verifying: the code in clear, the details sealed", () => {
     expect(answer.code).toBe("LINK_ACCESS_DENIED");
     expect(env.open(answer)).toMatchObject({ ok: false, error: { code: "LINK_ACCESS_DENIED", message: expect.stringContaining("service:link:read") } });
     expect(env.ran).toEqual([]);
+  });
+
+  test("with SQL_BROWSER_PERMISSION_READ set, the creator is asked for that name instead, and refused naming it", async () => {
+    const permissions = configuredPermissions({ SQL_BROWSER_PERMISSION_READ: "example:explorer:read" });
+    for (const slug of ["run-query", "describe-database"] as const) {
+      const env = setup(slug, { permissions });
+      expect((await env.handler(env.payload)).ok).toBe(true);
+      expect(env.asked).toEqual([{ user: "user-7", permission: "example:explorer:read", nrn: NRN }]);
+    }
+    const refused = setup("run-query", { permissions, granted: false });
+    const answer = await refused.handler(refused.payload);
+    expect(answer.code).toBe("LINK_ACCESS_DENIED");
+    expect(refused.open(answer)).toMatchObject({ ok: false, error: { code: "LINK_ACCESS_DENIED", message: expect.stringContaining("it needs example:explorer:read on the link") } });
+    expect(refused.ran).toEqual([]);
   });
 
   test("a write is refused with the code the plugin offers run-statement for", async () => {
