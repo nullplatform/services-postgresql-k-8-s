@@ -18,7 +18,8 @@
  *   2. a light claim: PATCH `in_progress` with a random claim token. No settle and read-back as
  *      run-statement does: a duplicate read is harmless, and only the run whose claim is still
  *      stored reports (step 5).
- *   3. `/authz`: the creator holds `service:link:read` at the link's NRN (service-api lets anyone
+ *   3. `/authz`: the creator holds the read permission at the link's NRN (permissions.ts:
+ *      `service:link:read` unless SQL_BROWSER_PERMISSION_READ names another; service-api lets anyone
  *      with `service:action:create` on the link create the action).
  *   4. the database: run-query classifies the statement (a write is refused with the code the
  *      plugin offers run-statement for) and runs it READ ONLY with `limit + 1` rows and 512 KiB of
@@ -40,14 +41,15 @@ import { classify } from "./classify";
 import type { DatabaseConnection, ResolveConnection } from "./connection";
 import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError, REPORT_RETRY_MS } from "./platform";
 import { codeOf, logText } from "./logText";
+import type { LinkPermissions } from "./permissions";
 import { type Database, type QueryResult, QueryError, type RequestOptions, redact } from "./postgres";
 import { CommandError, type QueryParameters, READ_ACTIONS, type ReadActionSlug, type ReadParameters, isEphemeral, parseReadParameters } from "./protocol";
 import { SEALED_MAX_BYTES, type Sealed, type SealedPayload, checkReplyKey, seal } from "./seal";
 
-/** What the user who created the action must hold at the link's NRN, per read. */
-export const LINK_PERMISSION: Record<ReadActionSlug, string> = {
-  "describe-database": "service:link:read",
-  "run-query": "service:link:read",
+/** Which configured permission (permissions.ts) the user who created the action must hold at the link's NRN, per read. */
+export const LINK_PERMISSION: Record<ReadActionSlug, keyof LinkPermissions> = {
+  "describe-database": "read",
+  "run-query": "read",
 };
 
 export const ID = /^[A-Za-z0-9-]{1,64}$/;
@@ -108,12 +110,12 @@ async function verify(platform: Platform, linkId: string, actionId: string): Pro
 }
 
 /**
- * The user who created the action holds the read's permission at the link's own NRN: the same
- * check the services API makes to read the link. A check that cannot be made refuses.
+ * The user who created the action holds the read's permission at the link's own NRN: by default
+ * the same check the services API makes to read the link. A check that cannot be made refuses.
  */
-export async function checkPermission(platform: Platform, linkId: string, { link, slug, createdBy }: Pick<Verified, "link" | "slug" | "createdBy">): Promise<void> {
+export async function checkPermission(platform: Platform, permissions: LinkPermissions, linkId: string, { link, slug, createdBy }: Pick<Verified, "link" | "slug" | "createdBy">): Promise<void> {
   if (typeof link.entity_nrn !== "string" || !link.entity_nrn) throw new CommandError(`link ${linkId} has no NRN to check permissions at`, 403, "LINK_ACCESS_DENIED");
-  const permission = LINK_PERMISSION[slug];
+  const permission = permissions[LINK_PERMISSION[slug]];
   let granted: boolean;
   try {
     granted = await platform.isActionGranted(createdBy, permission, link.entity_nrn);
@@ -196,6 +198,8 @@ export interface ReadActionOptions {
   platform: Platform;
   database: Database;
   resolveConnection: ResolveConnection;
+  /** What the creator is asked for (permissions.ts). */
+  permissions: LinkPermissions;
   log?: (text: string) => void;
   /** The most bytes of plaintext one sealed result holds (SEALED_MAX_BYTES); the tests lower it. */
   sealMaxBytes?: number;
@@ -203,7 +207,7 @@ export interface ReadActionOptions {
   reportRetryMs?: readonly number[];
 }
 
-export function createReadActionHandler({ platform, database, resolveConnection, log = (text: string) => console.error(text), sealMaxBytes = SEALED_MAX_BYTES, reportRetryMs = REPORT_RETRY_MS }: ReadActionOptions): ReadActionHandler {
+export function createReadActionHandler({ platform, database, resolveConnection, permissions, log = (text: string) => console.error(text), sealMaxBytes = SEALED_MAX_BYTES, reportRetryMs = REPORT_RETRY_MS }: ReadActionOptions): ReadActionHandler {
   // In this process, an action id is taken before the first await, so a second delivery while the
   // first is being checked finds it taken. Released when the run ends: by then service-api no
   // longer has it `pending`, or has its results, and that is what turns any later delivery away.
@@ -238,7 +242,7 @@ export function createReadActionHandler({ platform, database, resolveConnection,
     let payload: SealedPayload;
     try {
       // Before anything touches the database; after the claim, so only a run that holds the action reports a refusal.
-      await checkPermission(platform, linkId, verified);
+      await checkPermission(platform, permissions, linkId, verified);
       const connection = await resolveConnection(verified.link);
       // Known to the scrubber from here on, whatever fails next.
       secrets.push(connection.password);

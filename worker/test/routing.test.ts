@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { type Logger, handle, noopTracing, recordingPlatform } from "@nullplatform/plugin";
 import { type EntrypointRun, bridgeConfigOf } from "../src/bridge";
+import { DEFAULT_PERMISSIONS } from "../src/permissions";
 import { PlatformError } from "../src/platform";
 import type { EphemeralAnswer, EphemeralReadHandler } from "../src/ephemeral";
 import { NOT_CONFIGURED, QUERY_EXPLORER_ONLY, createWorker, leaveAlone, leaveEphemeralAlone } from "../src/plugin";
@@ -143,7 +144,7 @@ describe("routing: the query explorer's link actions", () => {
     ["with a null link", (slug) => linkAction(slug, { link: null })],
     ["with a link without an id", (slug) => linkAction(slug, { link: {} })],
   ];
-  const nowhere = { platform: {} as never, database: {} as never, resolveConnection: async () => Promise.reject(new Error("never asked")) };
+  const nowhere = { platform: {} as never, database: {} as never, resolveConnection: async () => Promise.reject(new Error("never asked")), permissions: DEFAULT_PERMISSIONS };
   for (const [name, document] of incomplete) {
     test(`one of the three ${name}: ignored by its own route on both pins, never bash`, async () => {
       const explorer = setup({ queryExplorer: true, read: createReadActionHandler({ ...nowhere, log: () => {} }), statement: createStatementHandler({ ...nowhere, log: () => {} }) });

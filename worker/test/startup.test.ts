@@ -53,6 +53,23 @@ describe("startup: the connection resolver", () => {
     expect(stderr).not.toContain(PASSWORD);
   });
 
+  test("a permission name that is not an authz action name refuses too, whatever it was started for", async () => {
+    for (const env of [{ SQL_BROWSER_PERMISSION_READ: "" }, { SQL_BROWSER_PERMISSION_WRITE: "  " }, { SQL_BROWSER_PERMISSION_READ: "Service:Link:Read" }] as Array<Record<string, string>>) {
+      for (const resolver of [{}, { SQL_BROWSER_DEV_DATABASE_URL: NOWHERE }] as Array<Record<string, string>>) {
+        const { stdout, stderr, exitCode } = await start({ ...resolver, ...env, NP_ACTION_CONTEXT: JSON.stringify(linkAction("run-query")) }, ["--describe"]);
+        expect(exitCode).toBe(1);
+        expect(stdout).toBe("");
+        expect(stderr).toContain(`[sql-browser] refusing to start: ${Object.keys(env)[0]}=`);
+      }
+    }
+  });
+
+  test("valid permission names start it", async () => {
+    const { stdout, exitCode } = await start({ SQL_BROWSER_DEV_DATABASE_URL: NOWHERE, SQL_BROWSER_PERMISSION_READ: "example:explorer:read", SQL_BROWSER_PERMISSION_WRITE: "example:explorer:write" }, ["--describe"]);
+    expect(exitCode).toBe(0);
+    expect(JSON.parse(stdout)).toMatchObject({ name: "worker", components: [] });
+  });
+
   test("a statement timeout that is not a number refuses too", async () => {
     const { stderr, exitCode } = await start({ SQL_BROWSER_DEV_DATABASE_URL: NOWHERE, SQL_BROWSER_STATEMENT_TIMEOUT_MS: "10s" }, ["--describe"]);
     expect(exitCode).not.toBe(0);

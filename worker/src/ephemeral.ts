@@ -32,7 +32,8 @@
  *      no longer ago than the specification's `timeout_ms` plus CLOCK_SKEW_MS, so an action left
  *      `in_progress` is never answered later; the link is active (or updating); the parameters
  *      follow the read's rules (protocol.ts) and the reply key is usable.
- *   3. `/authz`: the creator holds `service:link:read` at the link's NRN.
+ *   3. `/authz`: the creator holds the read permission at the link's NRN, as for a durable read
+ *      (permissions.ts: `service:link:read` unless SQL_BROWSER_PERMISSION_READ names another).
  *   4. the database, exactly as a durable read (readAction.ts): run-query classified and run READ
  *      ONLY; describe-database lists the user schemas. service-api waits `timeout_ms` for the answer
  *      and then ends the action `failed`, so the database step gets only what is left of it, less
@@ -48,6 +49,7 @@
 import type { ResolveConnection } from "./connection";
 import { parametersDigest, replyKeyDigest } from "./digest";
 import { logText } from "./logText";
+import type { LinkPermissions } from "./permissions";
 import type { Platform } from "./platform";
 import type { Database, QueryResult } from "./postgres";
 import { CommandError, type QueryParameters, READ_ACTIONS, REPLY_KEY, ephemeralTimeoutMs, isEphemeral, parseEphemeralReadParameters } from "./protocol";
@@ -89,6 +91,8 @@ export interface EphemeralReadOptions {
   platform: Platform;
   database: Database;
   resolveConnection: ResolveConnection;
+  /** What the creator is asked for (permissions.ts). */
+  permissions: LinkPermissions;
   /** The worker's log (stderr): ids, slugs and codes only. */
   log?: (text: string) => void;
   /** The most bytes of plaintext one sealed answer holds (SEALED_MAX_BYTES); the tests lower it. */
@@ -132,7 +136,7 @@ function deliveryOf(payload: Record<string, unknown>): Delivery | undefined {
 /** A code in the form service-api accepts; every code this worker raises already is one. */
 const wireCode = (code: string): string => (WIRE_CODE.test(code) ? code : "WORKER");
 
-export function createEphemeralReadHandler({ platform, database, resolveConnection, log = (text: string) => console.error(text), sealMaxBytes = SEALED_MAX_BYTES, now = Date.now }: EphemeralReadOptions): EphemeralReadHandler {
+export function createEphemeralReadHandler({ platform, database, resolveConnection, permissions, log = (text: string) => console.error(text), sealMaxBytes = SEALED_MAX_BYTES, now = Date.now }: EphemeralReadOptions): EphemeralReadHandler {
   // In this process, an action id is taken before the first await: a second delivery of the same
   // action while the first runs is refused. service-api executes an action once.
   const running = new Set<string>();
@@ -196,7 +200,7 @@ export function createEphemeralReadHandler({ platform, database, resolveConnecti
     const { slug } = verified;
     const secrets: string[] = [];
     try {
-      await checkPermission(platform, delivery.linkId, verified);
+      await checkPermission(platform, permissions, delivery.linkId, verified);
       const connection = await resolveConnection(verified.link);
       // Known to the scrubber from here on, whatever fails next.
       secrets.push(connection.password);

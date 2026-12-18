@@ -150,7 +150,7 @@ delivery, failing closed:
    specification's `timeout_ms` (15 s when it names none, as service-api) plus 5 s for clock skew, and no more than 5 s ahead
    (`EXECUTION_EXPIRED`): an action left `in_progress` is never answered later. The link is active or updating
    (`LINK_NOT_READY`); the parameters follow the read's rules and the reply key is usable (`BAD_REQUEST`).
-4. `/authz` (`service:link:read` for the creator), then the database exactly as a durable read (classified, READ ONLY,
+4. `/authz` (the read permission for the creator, `service:link:read` by default), then the database exactly as a durable read (classified, READ ONLY,
    the same caps). Its limits sit under the 20 s timeout: 3 s to connect, 10 s of `statement_timeout`. service-api
    stops waiting at `timeout_ms` and ends the action `failed`, so the database step gets only what is left of it,
    counted from the earlier of `updated_at` and the delivery's arrival, less 2 s for the answer to travel back. With
@@ -245,7 +245,8 @@ Sealed `data`:
 ### `run-statement` — `{ sql, kind: write | destructive }`
 
 Not sealed (`src/statement.ts`): the declared `kind` is checked against the statement (`KIND_MISMATCH`
-when it declares less than it does), the creator needs `service:link:read` **and** `service:link:write`, the action is
+when it declares less than it does), the creator needs the read **and** the write permission (`service:link:read` and
+`service:link:write` by default, see [Environment](#environment)), the action is
 claimed with a token that is read back after 1 s (two deliveries do not both commit), and the results say what the
 statement did: `{ command, rows_affected, row_count, truncated, elapsed_ms }` or `{ error: { code, message } }` with a
 message the worker wrote (the SQLSTATE class and position; never the database's words). No rows are kept. Like the
@@ -280,7 +281,8 @@ extension.
    - `LINK_ACCESS_DENIED`: the action names no `created_by`.
 4. **Claimed**, lightly: `PATCH { status: in_progress, results: { claim: <random uuid> } }`. No settle and read-back
    (run-statement has one): a duplicate read is harmless, and only the run whose claim is still stored reports (6).
-5. **Run**: the creator must hold **`service:link:read`** at the link's `entity_nrn` (`GET /authz?nrn=&action=&user_id=`,
+5. **Run**: the creator must hold the read permission (**`service:link:read`** unless `SQL_BROWSER_PERMISSION_READ` names
+   another) at the link's `entity_nrn` (`GET /authz?nrn=&action=&user_id=`,
    never cached; `LINK_ACCESS_DENIED`, or `PERMISSION_CHECK_FAILED` when the check cannot be made). service-api lets
    anyone with `service:action:create` on the link create the action, so this check is the worker's. Then
    `resolveConnection(link)`, whose password the scrubber knows from then on, and the database.
@@ -299,7 +301,7 @@ extension.
 |---|---|---|
 | `ACTION_NOT_PENDING`, `ACTION_ALREADY_RUN`, `NOT_A_READ_ACTION`, `LINK_NOT_READY`, `LINK_NOT_FOUND`, `NOT_FOUND`, `NO_CREDENTIALS`, `ALREADY_TAKEN`, `CLAIM_LOST` | agent summary only | left alone (`ignored`) |
 | `BAD_REQUEST` | `results.error.code` | parameters or reply key refused, before the claim |
-| `LINK_ACCESS_DENIED` | `results.error.code` | no creator (before the claim), or the creator lacks `service:link:read` |
+| `LINK_ACCESS_DENIED` | `results.error.code` | no creator (before the claim), or the creator lacks the read permission |
 | `PERMISSION_CHECK_FAILED` | `results.error.code` | `/authz` could not be asked |
 | `WRITE_STATEMENT`, `DESTRUCTIVE_STATEMENT` | `results.error.code` | the statement writes: run it as `run-statement` with that kind |
 | `QUERY_FAILED` | `results.error.code` | the database refused the statement (message, `sqlstate`, `position` sealed) |
@@ -417,6 +419,12 @@ The routes call `resolveConnection(link) → { host, port, database, user, passw
 | `SQL_BROWSER_CONNECT_TIMEOUT_MS` | how long opening the connection may take, default 3000 (read only with a resolver) |
 | `SQL_BROWSER_ROW_MAX_BYTES` | the most bytes one row may take as the database sends it, default 4194304 (read only with a resolver) |
 | `SQL_BROWSER_MAX_CONCURRENT_REQUESTS` | requests that hold a connection at once, default 8; the rest wait their turn up to the deadline (read only with a resolver) |
+| `SQL_BROWSER_PERMISSION_READ` | the permission the creator of `describe-database` and `run-query` (durable or ephemeral) and of `run-statement` must hold at the link's NRN, default `service:link:read` |
+| `SQL_BROWSER_PERMISSION_WRITE` | the permission the creator of `run-statement` must also hold, default `service:link:write` |
+
+A permission variable that is set must be an authz action name (`^[a-z0-9_-]+(:[a-z0-9_-]+)*$`, at most 60 characters):
+empty, blank or any other value makes **the worker refuse to start** (exit 1, a message on stderr), whatever it was
+started for.
 
 On the query explorer's pin, the agent's key reads the action and PATCHes it (service-api asks `service:action:write` for a PATCH), reads the link
 (and its secrets, for `postgres-db`), the link specification's action specifications, and `/authz`.
@@ -458,7 +466,7 @@ SQL_BROWSER_DEV_API_PORT=55450 bun run dev:api    # another port; SQL_BROWSER_* 
 ```
 
 It serves one `postgres-db` service (`svc-shop-db`, the id the plugin harness uses) with four links: one that can be
-queried, one still `creating`, one whose user lacks `service:link:read` (`LINK_ACCESS_DENIED`) and one on an application
+queried, one still `creating`, one whose user lacks the read permission (`LINK_ACCESS_DENIED`) and one on an application
 the user does not reach (403). Actions live in memory. Point the query explorer plugin's development harness at it
 with `?plugin=<the plugin's origin>&service=postgres-db&api=http://127.0.0.1:55441`.
 
