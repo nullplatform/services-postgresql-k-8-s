@@ -47,6 +47,15 @@ const SEEDED = { customers: 60, orders: 200, tables: 6 };
 const openConnections = async () => (await asAdmin<[number]>("SELECT count(*)::int4 FROM pg_stat_activity WHERE application_name = 'np-sql-browser'"))[0]![0];
 
 /**
+ * The most a countingProxy may have read beyond what the worker took in. Linux grows a loopback
+ * connection's buffers as it goes, up to tcp_rmem's 6 MiB to receive and tcp_wmem's 4 MiB to send
+ * (Ubuntu's defaults): the worker's receive buffer alone has held more than 4 MiB when the worker
+ * stopped. On top of them, the proxy holds a chunk of up to 512 KiB in memory and reads a few more
+ * before the worker's connection is gone.
+ */
+const IN_FLIGHT_MAX_BYTES = 12 * 1_048_576;
+
+/**
  * A TCP proxy in front of the database that counts the bytes it reads from the database for the
  * worker: how a test sees how much the worker let in before it closed the connection. It reads
  * only as fast as the worker does, so the count is what the worker received plus what the two
@@ -340,9 +349,9 @@ integration("the bytes of a row, counted as they arrive", () => {
       const proxy = await countingProxy();
       try {
         expect(await failure(createPostgres({ rowMaxBytes }).query(proxy.connection, "SELECT repeat('x', 100000000)", 10))).toMatchObject(expected);
-        // What the worker took in, plus what the kernel buffers between the proxy and it held: far from the 100 MB sent whole.
+        // What the worker took in, plus what was still on its way to it: far from the 100 MB sent whole.
         expect(proxy.passed()).toBeGreaterThan(rowMaxBytes);
-        expect(proxy.passed()).toBeLessThan(rowMaxBytes + 2_097_152);
+        expect(proxy.passed()).toBeLessThan(rowMaxBytes + IN_FLIGHT_MAX_BYTES);
       } finally {
         await proxy.close();
       }
