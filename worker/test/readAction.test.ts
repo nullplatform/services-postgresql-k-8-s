@@ -123,6 +123,14 @@ describe("read actions: a run", () => {
     expect(open()).toEqual({ ok: true, data: ANSWER });
   });
 
+  test("the answer is sealed to the action's own parameters.reply_key: a reply_key on the notification is not read", async () => {
+    const { handler, payload, open, stored } = setup();
+    const other = createReplyKey();
+    expect(await handler({ ...payload, reply_key: other.replyKey })).toMatchObject({ status: "success" });
+    expect(open()).toEqual({ ok: true, data: ANSWER });
+    expect(() => openSealed(stored.results!.sealed as Sealed, other.privateKey, "act-1")).toThrow();
+  });
+
   test("describe-database: the description, sealed", async () => {
     const { handler, payload, ran, open } = setup({ specification_id: "as-describe" });
     expect(await handler({ ...payload, specification: { id: "as-describe", slug: "describe-database" } })).toMatchObject({ status: "success" });

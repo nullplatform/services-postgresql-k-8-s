@@ -1,6 +1,6 @@
 /**
  * The little the worker reads from and writes to nullplatform: the link action it was notified of
- * (read, then reported on), the link and its action specifications, whether the user who created the
+ * (read, then reported on; an ephemeral one is only read), the link and its action specifications, whether the user who created the
  * action holds a permission on the link, and, for the `postgres-db` resolver, the link's service and
  * its specification. Reads use the agent's API key (NP_API_KEY, injected at spawn), so the worker can
  * only ever see its own organization — that is the tenancy check.
@@ -34,12 +34,16 @@ export interface Link {
 /** A link's custom action as service-api serializes it (`GET /link/{id}/action/{id}`). */
 export interface LinkAction {
   id: string;
+  /** The link the action belongs to: the action is read by its id, and the link in the path only authorizes the read. */
+  link_id?: string;
   status?: string;
   specification_id?: string;
   parameters?: Record<string, unknown> | null;
   results?: Record<string, unknown> | null;
   /** The user whose token created the action. */
   created_by?: string | null;
+  /** When the action last changed (ISO 8601): for an ephemeral one, when the execute call moved it to `in_progress`. */
+  updated_at?: string;
 }
 
 /**
@@ -56,6 +60,8 @@ export interface Specification {
   id: string;
   slug?: string;
   name?: string;
+  /** An action specification's annotations: `execution` and `timeout_ms` say whether it is ephemeral (protocol.ts). */
+  annotations?: Record<string, unknown> | null;
 }
 
 export interface Platform {

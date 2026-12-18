@@ -6,17 +6,24 @@
  *   bun dev/run.ts run-query "SELECT * FROM customers ORDER BY id" 5
  *   bun dev/run.ts run-statement "INSERT INTO notes (body) VALUES ('x')" write
  *
- * The stand-in answers what the worker asks the platform: the token exchange, the action (pending,
- * with the parameters given here and a fresh reply key), the link (active) and its action
- * specifications (the service's, see actionsDir), authz (granted), and the worker's PATCHes, merged as service-api
- * merges them. It grants everything: it proves the worker's path, not anyone's permissions.
+ * The stand-in answers what the worker asks the platform: the token exchange, the action, the link
+ * (active) and its action specifications (the service's, see actionsDir), authz (granted), and the
+ * worker's PATCHes, merged as service-api merges them. It grants everything: it proves the worker's
+ * path, not anyone's permissions.
  *
- * Printed: a read's sealed result opened with the private key of the reply key, as the plugin opens
- * it (`{ ok, data }` or `{ ok: false, error }`); for run-statement, the action's status and results.
+ * A read is ephemeral, so it runs as its execute call does: the action is `in_progress` with the
+ * parameters given here and `results.reply_key_sha256` of a fresh reply key, and the worker gets a
+ * `service:action:execute` delivery with that key. run-statement is durable: the action is `pending`
+ * and the worker gets its `service:action:create` notification.
+ *
+ * Printed: a read's sealed answer opened with the private key of the reply key, as the plugin opens
+ * it (`{ ok, data }` or `{ ok: false, error }`; the worker's answer as it is when nothing is sealed);
+ * for run-statement, the action's status and results.
  * Set SQL_BROWSER_DEV_WORKER to run another build of the worker (e.g. `./dist/worker`).
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { parametersDigest, replyKeyDigest } from "../src/digest";
 import { type Sealed, createReplyKey, openSealed } from "../src/seal";
 import { actionsDir, DEV_DATABASE_URL as NAME, devDatabaseUrl, root } from "./database-url";
 
@@ -37,20 +44,21 @@ const ACTION = "0b661fa7-b995-4010-9a60-5861ac957ba4";
 const LINK = "dev-link-1";
 const LINK_SPECIFICATION = "dev-link-specification-1";
 const specification = { ...JSON.parse(readFileSync(join(actionsDir, `${slug}.json.tpl`), "utf8")), id: `dev-${slug}` };
+const USER = "dev-user";
 const client = createReplyKey();
+const read = slug !== "run-statement";
 const parameters: Record<string, unknown> =
-  slug === "describe-database"
-    ? { reply_key: client.replyKey }
-    : slug === "run-query"
-      ? { sql, ...(extra === undefined ? {} : { limit: Number(extra) }), reply_key: client.replyKey }
-      : { sql, kind: extra ?? "write" };
-const action: { id: string; status: string; specification_id: string; created_by: string; parameters: Record<string, unknown>; results: Record<string, unknown> } = {
+  slug === "describe-database" ? {} : slug === "run-query" ? { sql, ...(extra === undefined ? {} : { limit: Number(extra) }) } : { sql, kind: extra ?? "write" };
+const action: { id: string; link_id: string; status: string; specification_id: string; created_by: string; parameters: Record<string, unknown>; results: Record<string, unknown>; updated_at: string } = {
   id: ACTION,
-  status: "pending",
+  link_id: LINK,
+  // A read as its execute call leaves it: in_progress, with the reply key bound to it.
+  status: read ? "in_progress" : "pending",
   specification_id: specification.id,
-  created_by: "dev-user",
+  created_by: USER,
   parameters,
-  results: {},
+  results: read ? { reply_key_sha256: replyKeyDigest(client.replyKey) } : {},
+  updated_at: new Date().toISOString(),
 };
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const merge = (into: Record<string, unknown>, from: Record<string, unknown>): Record<string, unknown> => {
@@ -80,18 +88,35 @@ const platform = Bun.serve({
   },
 });
 
-const document = { notification: { id: ACTION, action: "service:action:create", slug, status: "pending", type: "custom", parameters, specification: { id: specification.id, slug }, link: { id: LINK, specification: { id: LINK_SPECIFICATION, slug: "database-user" } }, service: { id: "dev-service" }, user: { id: 1 }, entity_nrn: NRN } };
+const link = { id: LINK, specification: { id: LINK_SPECIFICATION, slug: "database-user" } };
+const document = read
+  ? { notification: { id: ACTION, action: "service:action:execute", type: "custom", entity_nrn: NRN, created_by: USER, requested_by: USER, parameters_digest: parametersDigest(parameters), reply_key: client.replyKey, specification: { id: specification.id, slug }, link, service: { id: "dev-service" } } }
+  : { notification: { id: ACTION, action: "service:action:create", slug, status: "pending", type: "custom", parameters, specification: { id: specification.id, slug }, link, service: { id: "dev-service" }, user: { id: 1 }, entity_nrn: NRN } };
 const command = process.env.SQL_BROWSER_DEV_WORKER?.split(" ") ?? [process.execPath, join(root, "src/index.ts")];
 const worker = Bun.spawn(command, {
   cwd: root,
   env: { PATH: process.env.PATH ?? "", [NAME]: databaseUrl, NP_API_URL: `http://127.0.0.1:${platform.port}`, NP_API_KEY: "dev-key", NP_ACTION_CONTEXT: JSON.stringify(document) },
-  // The worker's own answer (a summary without the statement or the rows) is not what this prints.
-  stdout: "ignore",
+  // A read's answer is the worker's stdout; run-statement's is a summary without the statement, not what this prints.
+  stdout: "pipe",
   stderr: "inherit",
 });
-const exitCode = await worker.exited;
+const [output, exitCode] = await Promise.all([new Response(worker.stdout).text(), worker.exited]);
 await platform.stop(true);
 
-const sealed = action.results.sealed as Sealed | undefined;
-console.log(JSON.stringify(sealed ? openSealed(sealed, client.privateKey, ACTION) : { status: action.status, results: action.results }, null, 2));
+/** The read's answer: what the worker's route wrote on stdout (`{ ok, sealed?, code? }`), or the worker's own output when it has none. */
+function answerOf(text: string): { ok?: boolean; sealed?: Sealed } | unknown {
+  try {
+    const parsed = JSON.parse(text) as { data?: { stdout?: unknown } };
+    return typeof parsed.data?.stdout === "string" ? JSON.parse(parsed.data.stdout) : parsed;
+  } catch {
+    return { output: text };
+  }
+}
+
+if (read) {
+  const answer = answerOf(output) as { sealed?: Sealed };
+  console.log(JSON.stringify(answer.sealed ? openSealed(answer.sealed, client.privateKey, ACTION) : answer, null, 2));
+} else {
+  console.log(JSON.stringify({ status: action.status, results: action.results }, null, 2));
+}
 process.exit(exitCode);

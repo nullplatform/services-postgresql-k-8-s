@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { type Logger, handle, noopTracing, recordingPlatform } from "@nullplatform/plugin";
 import { type EntrypointRun, bridgeConfigOf } from "../src/bridge";
 import { PlatformError } from "../src/platform";
-import { NOT_CONFIGURED, QUERY_EXPLORER_ONLY, createWorker, leaveAlone } from "../src/plugin";
+import type { EphemeralAnswer, EphemeralReadHandler } from "../src/ephemeral";
+import { NOT_CONFIGURED, QUERY_EXPLORER_ONLY, createWorker, leaveAlone, leaveEphemeralAlone } from "../src/plugin";
 import { type ReadActionHandler, type ReadOutcome, createReadActionHandler } from "../src/readAction";
 import { type StatementHandler, type StatementOutcome, createStatementHandler } from "../src/statement";
 
@@ -17,13 +18,15 @@ const THREE = ["describe-database", "run-query", "run-statement"];
 interface Setup {
   read?: ReadActionHandler;
   statement?: StatementHandler;
+  ephemeral?: EphemeralReadHandler;
   queryExplorer?: boolean;
   exitCode?: number;
 }
 
-function setup({ read = async (payload): Promise<ReadOutcome> => ({ action_id: String(payload.id), status: "success", message: "stub" }), statement = async (payload): Promise<StatementOutcome> => ({ action_id: String(payload.id), status: "success", message: "stub" }), queryExplorer = false, exitCode = 0 }: Setup = {}) {
+function setup({ read = async (payload): Promise<ReadOutcome> => ({ action_id: String(payload.id), status: "success", message: "stub" }), statement = async (payload): Promise<StatementOutcome> => ({ action_id: String(payload.id), status: "success", message: "stub" }), ephemeral = async (): Promise<EphemeralAnswer> => ({ ok: true, sealed: { v: 1, epk: "e", iv: "i", ct: "c" } }), queryExplorer = false, exitCode = 0 }: Setup = {}) {
   const reads: Array<Record<string, unknown>> = [];
   const statements: Array<Record<string, unknown>> = [];
+  const executions: Array<Record<string, unknown>> = [];
   const spawned: Array<{ argv: string[]; env: Record<string, string | undefined> }> = [];
   const logged: string[] = [];
   const spawn = async (argv: string[], env: Record<string, string | undefined>): Promise<EntrypointRun> => {
@@ -36,6 +39,7 @@ function setup({ read = async (payload): Promise<ReadOutcome> => ({ action_id: S
     commandTypes: ["scope", "service", "action"],
     read: async (payload) => (reads.push(payload), read(payload)),
     statement: async (payload) => (statements.push(payload), statement(payload)),
+    ephemeral: async (payload) => (executions.push(payload), ephemeral(payload)),
     queryExplorer,
     bridge: { ...bridgeConfigOf(ENV), spawn, mirror: { stdout: () => {}, stderr: () => {} } },
   });
@@ -44,7 +48,7 @@ function setup({ read = async (payload): Promise<ReadOutcome> => ({ action_id: S
     const { output, success } = await handle(worker, typeof document === "string" ? document : JSON.stringify(document), { log, fetch: recordingPlatform().fetch, tracing: noopTracing });
     return { success, output: JSON.parse(output) };
   };
-  return { worker, answer, reads, statements, spawned, logged };
+  return { worker, answer, reads, statements, executions, spawned, logged };
 }
 
 /** A link action's notification, as the agent delivers it: `{ notification: <the action's context> }`. */
@@ -84,6 +88,31 @@ describe("routing: the query explorer's link actions", () => {
     expect(success).toBe(true);
     expect(statements).toHaveLength(1);
     expect(reads).toEqual([]);
+    expect(spawned).toEqual([]);
+  });
+
+  test("every service:action:execute goes to the ephemeral route, whatever its slug: its answer is stdout; no durable route runs, bash never runs", async () => {
+    const { answer, reads, statements, executions, spawned } = setup();
+    for (const slug of ["describe-database", "run-query", "run-statement", "anything"]) {
+      // The execute delivery carries identifiers and the execute call's reply key: no parameters, no status.
+      const { success, output } = await answer(linkAction(slug, { action: "service:action:execute", status: undefined, parameters: undefined, created_by: "u-1", requested_by: "u-1", parameters_digest: "0".repeat(64), reply_key: "k" }));
+      expect(success).toBe(true);
+      expect(output).toEqual({ success: true, data: { stdout: JSON.stringify({ ok: true, sealed: { v: 1, epk: "e", iv: "i", ct: "c" } }) } });
+    }
+    expect(executions).toHaveLength(4);
+    expect(reads).toEqual([]);
+    expect(statements).toEqual([]);
+    expect(spawned).toEqual([]);
+  });
+
+  test("without a connection resolver (leaveEphemeralAlone) an execution is refused with the code alone, without a request; never bash's", async () => {
+    const { answer, executions, spawned } = setup({ ephemeral: leaveEphemeralAlone });
+    for (const slug of ["describe-database", "run-query", "anything"]) {
+      const { success, output } = await answer(linkAction(slug, { action: "service:action:execute", status: undefined, parameters: undefined, reply_key: "k" }));
+      expect(success).toBe(true);
+      expect(JSON.parse(output.data.stdout)).toEqual({ ok: false, code: NOT_CONFIGURED });
+    }
+    expect(executions).toHaveLength(3);
     expect(spawned).toEqual([]);
   });
 
@@ -158,7 +187,7 @@ describe("routing: the query explorer's pin runs no bash", () => {
 
   test("describe: the same routes by name, the third answered without bash", () => {
     const { worker } = setup({ queryExplorer: true });
-    expect(worker.routes.map((route) => route.name)).toEqual(["read-action", "run-statement", "execute"]);
+    expect(worker.routes.map((route) => route.name)).toEqual(["ephemeral-read", "read-action", "run-statement", "execute"]);
   });
 });
 
@@ -206,6 +235,6 @@ describe("describe", () => {
     expect(manifest).toMatchObject({ name: "postgres-db", slug: "postgres-db", version: "1.2.3", command_types: ["scope", "service", "action"], agent: { selector: { package: "postgres-db" }, sources: ["service", "telemetry"] } });
     // As the bridge's, it registers no channel of its own: the service's tofu module manages it.
     expect(manifest.components).toEqual([]);
-    expect(worker.routes.map((route) => route.name)).toEqual(["read-action", "run-statement", "execute"]);
+    expect(worker.routes.map((route) => route.name)).toEqual(["ephemeral-read", "read-action", "run-statement", "execute"]);
   });
 });
