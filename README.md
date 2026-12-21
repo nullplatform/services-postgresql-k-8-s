@@ -22,6 +22,7 @@ The service lives under [`postgres-db/`](./postgres-db) so the repo stays open f
 │   │   ├── service-spec.json.tpl         # Service schema (attributes user sees)
 │   │   ├── links/database-user.json.tpl  # Link schema (permissions, credentials)
 │   │   ├── links/database-user/actions/  # The query explorer's link actions (run by worker/, not by a workflow)
+│   │   ├── checklist/                    # OpenTofu module: optional catalog of suggested checklist items for run-statement (outputs only)
 │   │   └── actions/
 │   │       ├── run-ddl-query.json.tpl
 │   │       └── run-dml-query.json.tpl
@@ -121,6 +122,7 @@ The service needs no infrastructure layer of its own: the worker runs on the age
 | Layer | What | Module |
 |---|---|---|
 | nullplatform (nullplatform API key) | The installation of the package and the agent channel | tofu-modules' `service_package_installation` |
+| nullplatform (nullplatform API key), optional | Suggested checklist items for the query explorer's destructive statements, which your organization composes into its own checklist and approval action for service actions | [`postgres-db/specs/checklist`](./postgres-db/specs/checklist), with tofu-modules' `approvals/checklist` and `approvals/action` (see [Approval checklist items](#approval-checklist-items)) |
 
 Pick ONE release of this repository (the latest is on its [releases page](https://github.com/nullplatform/services-postgresql-k-8-s/releases)) and install its version.
 
@@ -145,6 +147,53 @@ The link `database-user` and the actions `run-ddl-query` and `run-dml-query` com
 Prerequisites: an agent whose `TAGS` match the channel's `tags_selectors`, with `public.ecr.aws/nullplatform/*` in `worker.allowedRegistries` and `np-postgres-db` in its `worker_orchestrated_packages` (the worker then runs as the agent's service account, the one with the RBAC above), on a cluster that meets the [cluster prerequisites](#cluster-prerequisites).
 
 The query explorer's link actions need one more pin of the same image, to a worker with `SQL_BROWSER_RESOLVER=postgres-db` and an API key that can read link secrets, fed by its own agent channel: source `service`, filtered by `specification.slug` in `describe-database`, `run-query` and `run-statement`. The service's own channel then excludes the three slugs (`specification.slug` `$nin` them). A worker without `SQL_BROWSER_RESOLVER` leaves those actions alone, so the service's worker does nothing with one it gets; a worker with it leaves every other command alone and never runs the entrypoint, so the query explorer's worker does nothing with a service command it gets. See [Two pins of one image](./worker/README.md#two-pins-of-one-image).
+
+## Approval checklist items
+
+[`postgres-db/specs/checklist`](./postgres-db/specs/checklist) is an optional catalog of suggested checklist items for the service's write actions. It exports them as its output `checklist_items`, in the format of a checklist specification's `definition.items`, and creates nothing: no checklist specification and no approval action. Which actions to gate, with which items and severities, is the organization's policy: it picks the items it wants from this catalog, from other services' and of its own, and composes them into its own checklist. The service runs the same without it; what the service needs to run is in [Requirements](#requirements).
+
+An NRN holds one approval action per action and dimensions, evaluated by one checklist, and every service action is a `service:action:create`: so the organization keeps one checklist and one approval action for the actions of all its services, and a service that created either would collide with it.
+
+Every item applies only to `run-statement` with `kind` `destructive`. The worker refuses a statement whose kind does not match it, so the kind is a field an approval can rely on. A statement of kind `write` matches no item, nor do `run-query` and `describe-database`.
+
+| Item | What it asks |
+|---|---|
+| `sql_where_clause` | An `UPDATE` or `DELETE` has a `WHERE` (condition gate, a hint read from the statement's text: it applies when `UPDATE` or `DELETE` appears anywhere in the statement, and passes on the word `WHERE`, also inside a comment or a string) |
+| `sql_change_ticket` | The change ticket and the reason for the change (manual gate with inputs) |
+| `sql_recovery_plan` | Where the backup is, how to undo the change, or why losing the data is acceptable (manual gate, comment required) |
+
+Every id starts with `sql_`, so the items never clash with another service's items. Inputs: `include_change_ticket = false` leaves `sql_change_ticket` out, and `change_ticket_pattern` is the regular expression the ticket's id must match (default a tracker key such as `OPS-1234`; `null` accepts any text); to take only some of the items, filter `checklist_items` by `id`. Use the same release as the rest of the installation.
+
+```hcl
+module "postgres_approval_items" {
+  source = "git::https://github.com/nullplatform/services-postgresql-k-8-s.git//postgres-db/specs/checklist?ref=vX.Y.Z"
+}
+
+module "service_actions_checklist" {
+  source = "git::https://github.com/nullplatform/tofu-modules.git//nullplatform/approvals/checklist?ref=v9.30.0"
+
+  nrn  = var.nrn # the applications' NRN or one above it
+  name = "service-actions"
+  definition = {
+    execution_trigger = "any_approval"
+    # module.s3_approval_items: the same kind of module, from services-s-3
+    items = concat(module.s3_approval_items.checklist_items, module.postgres_approval_items.checklist_items)
+  }
+}
+
+module "service_actions_approval" {
+  source = "git::https://github.com/nullplatform/tofu-modules.git//nullplatform/approvals/action?ref=v9.30.0"
+
+  nrn    = var.nrn
+  action = "service:action:create"
+  checklist = {
+    specification_id = module.service_actions_checklist.current_version_id
+    on_fail          = "pending" # a failed checklist waits until the requester cancels or asks for a review
+  }
+}
+```
+
+services-s-3's [`examples/org-stack`](https://github.com/nullplatform/services-s-3/tree/main/aws-s3-bucket/specs/checklist/examples/org-stack) has the whole stack, with an item of the organization's own, and how to adopt an approval action for `service:action:create` created by hand: the API refuses a second one at the same NRN and dimensions.
 
 ## How the package is published
 
