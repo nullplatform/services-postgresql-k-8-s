@@ -26,7 +26,7 @@ RUN if [ "$TARGETARCH" = "arm64" ]; then t=bun-linux-arm64-musl; else t=bun-linu
 # with a writable HOME, NP_AGENT_PLUGIN=np-agent-v1 and ENTRYPOINT ["worker"]. Only its `worker`
 # binary (the bridge) is replaced, by ours, which keeps the bridge's behaviour for every command that
 # is not one of the query explorer's link actions.
-FROM public.ecr.aws/nullplatform/scopes/worker-bridge:2.0.9
+FROM public.ecr.aws/nullplatform/scopes/worker-bridge:2.0.11
 
 # Tooling the workflows call (the bridge base stays minimal on purpose):
 # gomplate renders the chart values, openssl generates passwords, uuidgen
