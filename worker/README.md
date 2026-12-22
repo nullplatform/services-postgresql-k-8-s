@@ -105,9 +105,10 @@ plugin ── polls GET /link/{id}/action/{actionId} until it ended; opens `seal
 ```
 
 The notification only says WHICH action to run: its `id` and `link.id` (and `specification.slug`, for routing). The
-action, its specification and its parameters are read back from service-api with the agent's key, never cached; the
-envelope's own `parameters` are ignored. An approval configured on `service:action:create` holds the action in
-`pending_create`; the worker leaves it alone and runs it on the notification that follows the approval (`pending`).
+action and its parameters are read back from service-api with the agent's key, never cached, and its specification from
+the link specification's action specifications, cached for an hour; the envelope's own `parameters` are ignored. An
+approval configured on `service:action:create` holds the action in `pending_create`; the worker leaves it alone and runs
+it on the notification that follows the approval (`pending`).
 
 ## The reads are ephemeral (`src/ephemeral.ts`)
 
@@ -146,7 +147,9 @@ delivery, failing closed:
    `parameters_digest` (`PARAMETERS_MISMATCH`); its `results.reply_key_sha256` is the sha256 of the delivery's
    `reply_key` (`REPLY_KEY_MISMATCH`, also when the action holds no such digest).
 3. Its specification is one of the link specification's reads, the slug the delivery names (`NOT_A_READ_ACTION`), and
-   ephemeral (`ACTION_NOT_EPHEMERAL`). Its `updated_at` (when it moved to `in_progress`) is no older than the
+   ephemeral (`ACTION_NOT_EPHEMERAL`). The link specification's action specifications are cached for an hour; when the
+   cached list does not hold the specification as ephemeral it is read again, once, before either refusal, so one
+   created or made ephemeral since is found. Its `updated_at` (when it moved to `in_progress`) is no older than the
    specification's `timeout_ms` (15 s when it names none, as service-api) plus 5 s for clock skew, and no more than 5 s ahead
    (`EXECUTION_EXPIRED`): an action left `in_progress` is never answered later. The link is active or updating
    (`LINK_NOT_READY`); the parameters follow the read's rules and the reply key is usable (`BAD_REQUEST`).

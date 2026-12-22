@@ -37,6 +37,21 @@ describe("platform", () => {
     ]);
   });
 
+  test("the action specifications read `fresh` skip the cache and replace what it holds", async () => {
+    let annotations: Record<string, unknown> = {};
+    const { seen, fetchImpl } = recordingFetch(() => new Response(JSON.stringify({ results: [{ id: "as-1", slug: "run-query", annotations }] }), { status: 200 }));
+    const client = createPlatform({ apiUrl: "https://api.test", apiKey: "k", fetchImpl });
+    expect(await client.listLinkActionSpecifications("ls-1")).toEqual([{ id: "as-1", slug: "run-query", annotations: {} }]);
+    annotations = { execution: "ephemeral" };
+    // Cached: still what was read first.
+    expect(await client.listLinkActionSpecifications("ls-1")).toEqual([{ id: "as-1", slug: "run-query", annotations: {} }]);
+    expect(await client.listLinkActionSpecifications("ls-1", { fresh: true })).toEqual([{ id: "as-1", slug: "run-query", annotations }]);
+    // And the cache now holds what the fresh read found.
+    expect(await client.listLinkActionSpecifications("ls-1")).toEqual([{ id: "as-1", slug: "run-query", annotations }]);
+    const list = "GET https://api.test/link_specification/ls-1/action_specification?limit=100";
+    expect(seen.slice(1)).toEqual([list, list]);
+  });
+
   test("reports on a link action with a PATCH of the report as it is; a refusal is a PlatformError", async () => {
     const bodies: unknown[] = [];
     const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {

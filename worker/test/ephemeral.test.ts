@@ -45,6 +45,8 @@ interface Options {
   /** Fields of the delivery that differ from the identifiers service-api sends for that action. */
   notification?: Record<string, unknown>;
   specs?: Specification[];
+  /** What service-api answers when the list is read again, past the cache; `specs` when not set. */
+  freshSpecs?: Specification[];
   granted?: boolean;
   fail?: Error;
   /** A service-api read that fails: `action`, `link` or `specifications`. */
@@ -77,7 +79,11 @@ function setup(slug: Slug = "run-query", options: Options = {}) {
   const platform = {
     getLinkAction: async () => (seen.push("action"), fail("action"), structuredClone(stored)),
     getLink: async () => (seen.push("link"), fail("link"), options.link ?? LINK),
-    listLinkActionSpecifications: async () => (seen.push("specifications"), fail("specifications"), options.specs ?? SPECS),
+    listLinkActionSpecifications: async (_id: string, list?: { fresh?: boolean }) => {
+      seen.push(list?.fresh ? "specifications (fresh)" : "specifications");
+      fail("specifications");
+      return (list?.fresh ? options.freshSpecs : undefined) ?? options.specs ?? SPECS;
+    },
     isActionGranted: async (user: string, permission: string, nrn: string) => {
       asked.push({ user, permission, nrn });
       return options.granted ?? true;
@@ -283,6 +289,30 @@ describe("the answer is sealed to the delivered reply key, once the action binds
   });
 });
 
+describe("a specification that changed after its list was cached", () => {
+  const durableQuery = SPECS.map((spec) => (spec.slug === "run-query" ? { ...spec, annotations: {} } : spec));
+
+  test("made ephemeral since: the list is read again and the read is answered", async () => {
+    const env = setup("run-query", { specs: durableQuery, freshSpecs: SPECS });
+    const answer = await env.handler(env.payload);
+    expect(env.open(answer)).toEqual({ ok: true, data: ANSWER });
+    expect(env.seen).toEqual(["action", "link", "specifications", "specifications (fresh)"]);
+  });
+
+  test("created since: the list is read again and the read is answered", async () => {
+    const env = setup("run-query", { specs: SPECS.filter((spec) => spec.slug !== "run-query"), freshSpecs: SPECS });
+    const answer = await env.handler(env.payload);
+    expect(env.open(answer)).toEqual({ ok: true, data: ANSWER });
+    expect(env.seen).toEqual(["action", "link", "specifications", "specifications (fresh)"]);
+  });
+
+  test("what the list answers when read again is what counts: a specification no longer ephemeral there is refused", async () => {
+    const env = setup("run-query", { specs: durableQuery, freshSpecs: durableQuery });
+    const answer = await env.handler(env.payload);
+    expect([answer.ok, answer.code, answer.sealed, env.ran]).toEqual([false, "ACTION_NOT_EPHEMERAL", undefined, []]);
+  });
+});
+
 describe("refusals while verifying: the code alone; nothing runs and nothing is written", () => {
   const refused = async (slug: Slug, options: Options) => {
     const env = setup(slug, options);
@@ -334,6 +364,17 @@ describe("refusals while verifying: the code alone; nothing runs and nothing is 
       ["ACTION_NOT_EPHEMERAL", "run-query", { specs: SPECS.map((spec) => ({ ...spec, annotations: null })) }],
     ];
     for (const [code, slug, options] of cases) expect([code, slug, (await refused(slug, options)).answer.code]).toEqual([code, slug, code]);
+  });
+
+  test("a specification the cached list does not hold as ephemeral is read again, once, before it is refused", async () => {
+    const durableQuery = SPECS.map((spec) => (spec.slug === "run-query" ? { ...spec, annotations: {} } : spec));
+    const withoutQuery = SPECS.filter((spec) => spec.slug !== "run-query");
+    // Still not ephemeral, or still not there, when read again: refused as before, after one more read.
+    for (const [code, specs] of [["ACTION_NOT_EPHEMERAL", durableQuery], ["NOT_A_READ_ACTION", withoutQuery]] as Array<[string, Specification[]]>) {
+      const { env, answer } = await refused("run-query", { specs });
+      expect([code, answer.code]).toEqual([code, code]);
+      expect(env.seen).toEqual(["action", "link", "specifications", "specifications (fresh)"]);
+    }
   });
 
   test("an action that moved to in_progress longer ago than the specification's timeout, plus the skew margin, is never answered", async () => {

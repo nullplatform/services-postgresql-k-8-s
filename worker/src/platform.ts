@@ -73,8 +73,8 @@ export interface Platform {
   isActionGranted(userId: string, action: string, nrn: string): Promise<boolean>;
   /** A link action, never cached: it decides whether the request is genuine. */
   getLinkAction(linkId: string, actionId: string): Promise<LinkAction>;
-  /** The action specifications of a link specification (cached like a specification). */
-  listLinkActionSpecifications(linkSpecificationId: string): Promise<Specification[]>;
+  /** The action specifications of a link specification: cached like a specification, unless `fresh`. */
+  listLinkActionSpecifications(linkSpecificationId: string, options?: { fresh?: boolean }): Promise<Specification[]>;
   /** Reports status, results and messages of a link action. */
   updateLinkAction(linkId: string, actionId: string, report: LinkActionReport): Promise<void>;
 }
@@ -161,7 +161,12 @@ export function createPlatform({ apiUrl = "https://api.nullplatform.com", apiKey
 
   return {
     getLinkAction: (linkId, actionId) => fresh<LinkAction>(linkActionPath(linkId, actionId)),
-    listLinkActionSpecifications: async (id) => (await get<{ results?: Specification[] }>(`/link_specification/${encodeURIComponent(id)}/action_specification?limit=100`, specificationTtlMs)).results ?? [],
+    listLinkActionSpecifications: async (id, { fresh: uncached = false } = {}) => {
+      const path = `/link_specification/${encodeURIComponent(id)}/action_specification?limit=100`;
+      const page = uncached ? await fresh<{ results?: Specification[] }>(path) : await get<{ results?: Specification[] }>(path, specificationTtlMs);
+      if (uncached) cache.set(path, { value: page, expiresAt: now() + specificationTtlMs });
+      return page.results ?? [];
+    },
     updateLinkAction: (linkId, actionId, report) => patch(linkActionPath(linkId, actionId), report),
     getService: (id) => get<Service>(`/service/${encodeURIComponent(id)}`, cacheTtlMs),
     getSpecification: (id) => get<Specification>(`/service_specification/${encodeURIComponent(id)}`, specificationTtlMs),

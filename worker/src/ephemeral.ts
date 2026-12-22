@@ -48,7 +48,7 @@
 import type { ResolveConnection } from "./connection";
 import { parametersDigest, replyKeyDigest } from "./digest";
 import { logText } from "./logText";
-import type { Platform } from "./platform";
+import type { Platform, Specification } from "./platform";
 import type { Database, QueryResult } from "./postgres";
 import { CommandError, type QueryParameters, READ_ACTIONS, REPLY_KEY, ephemeralTimeoutMs, isEphemeral, parseEphemeralReadParameters } from "./protocol";
 import { ID, type Verified, checkPermission, describeError, fitRows, isReadSlug, record, runOnDatabase, scrub } from "./readAction";
@@ -153,7 +153,11 @@ export function createEphemeralReadHandler({ platform, database, resolveConnecti
     const link = await platform.getLink(linkId, { secrets: false });
     if (!link.specification_id) throw new CommandError(`link ${linkId} names no specification`, 409, "LINK_NOT_READY");
     // By the specification's id, as service-api stored it; the delivery's slug must name the same one.
-    const specification = (await platform.listLinkActionSpecifications(link.specification_id)).find((spec) => spec.id === action.specification_id);
+    // From the cached list when it holds the specification as ephemeral; read again otherwise, since a
+    // specification created or made ephemeral after the list was cached is not in it yet.
+    const find = (specifications: Specification[]) => specifications.find((spec) => spec.id === action.specification_id);
+    const cached = find(await platform.listLinkActionSpecifications(link.specification_id));
+    const specification = isEphemeral(cached) ? cached : find(await platform.listLinkActionSpecifications(link.specification_id, { fresh: true }));
     const slug = specification?.slug;
     if (!isReadSlug(slug) || slug !== deliveredSlug) throw new CommandError(`action ${actionId} is not one of the link's read actions (${READ_ACTIONS.join(", ")})`, 403, "NOT_A_READ_ACTION");
     if (!isEphemeral(specification)) throw new CommandError(`action ${actionId} is not ephemeral`, 409, "ACTION_NOT_EPHEMERAL");
