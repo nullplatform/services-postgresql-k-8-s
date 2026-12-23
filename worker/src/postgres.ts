@@ -93,7 +93,7 @@ export interface DatabaseDescription {
 export interface RequestOptions {
   /**
    * How long the caller can still use the answer, in milliseconds from the call, waiting for a turn
-   * included: an ephemeral read's execution has a time service-api waits for it (ephemeral.ts).
+   * included: a sync read's execution has a time service-api waits for it (syncAction.ts).
    * A request still waiting for its turn when it runs out is WORKER_BUSY; one that gets its turn
    * with nothing left gives it back without connecting; both ran nothing. One still running then is
    * dropped as QUERY_TIMEOUT. Without it, only the worker's own `deadlineMs` holds.

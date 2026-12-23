@@ -11,7 +11,7 @@
  *             GET /link_specification/{id}/action_specification,
  *             POST /link/{id}/action, GET /link/{id}/action/{id},
  *             POST /link/{id}/action/{id}/execute ──▶ this server
- *   this server ── a durable action's notification, or an ephemeral one's execute delivery (answered
+ *   this server ── a durable action's notification, or a sync one's execute delivery (answered
  *             in the same call), over the agent's gRPC protocol ──▶ the worker
  *   worker ── POST /token, GET /link/{id}, GET /link_specification/{id}/action_specification,
  *             GET and PATCH /link/{id}/action/{id}, GET /authz ──▶ this server
@@ -33,22 +33,22 @@
  *   status, parameters, specification, link, service, user);
  * - approvals: every action is created `pending` and delivered at once (no `pending_create`).
  *
- * Ephemeral actions (a specification with `annotations.execution: "ephemeral"`: the two reads) are
- * created `pending` with no notification and no reply key. `POST …/execute` with `{ reply_key }` by
- * the creator moves the action `pending → in_progress` and, in the same step, stores
- * `results.reply_key_sha256` (which binds the reply key to the action); it delivers the action's
- * identifiers and the reply key to the worker synchronously (never its parameters), ends the action
- * `success` or `failed` with nothing more in its results, and answers `{ status, result }` with the
- * worker's answer, stored nowhere. UNVERIFIED: the execute endpoint follows the contract service-api
- * is being given (status codes, body and context fields), not its code. Not modeled: approvals,
- * parameter masking for other readers.
+ * Sync actions (a specification with `annotations.execution: "sync"`: the two reads, both with
+ * `persist_result: false`) are created `pending` with no notification. `POST …/execute` with
+ * `{ execution_input }` by the creator moves the action `pending → in_progress` and, in the same step,
+ * stores `results: { execution_input }`; it delivers the action's identifiers to the worker
+ * synchronously (never its parameters nor the execution input), ends the action `success` or
+ * `failed`, and answers 200 with the finished action. The worker's answer is only in that response's
+ * `results`: the stored ones are `{}`, or `{ error: { code } }` when it failed. UNVERIFIED: the
+ * execute endpoint follows the contract service-api is being given (status codes, body and context
+ * fields), not its code. Not modeled: approvals, sync actions whose result is persisted, parameter
+ * masking for other readers.
  */
 import Ajv, { type ValidateFunction } from "ajv";
 import { type Spawn, startPluginProcess } from "@nullplatform/plugin/testing";
 import { randomUUID } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
-import { parametersDigest, replyKeyDigest } from "../src/digest";
-import { ephemeralTimeoutMs } from "../src/protocol";
+import { isSyncSpecification, syncTimeoutMs } from "../src/protocol";
 import { join } from "node:path";
 import { actionsDir, DEV_DATABASE_URL, devDatabaseUrl, root } from "./database-url";
 
@@ -138,8 +138,8 @@ interface ActionSpecification {
   type: string;
   parallelize: boolean;
   retryable: boolean;
-  /** `execution: "ephemeral"`: run once through `POST …/execute`, within `timeout_ms`. */
-  annotations?: { execution?: string; timeout_ms?: number };
+  /** `execution: "sync"`: run once through `POST …/execute`, within `timeout_ms`. */
+  annotations?: { execution?: string; persist_result?: boolean; timeout_ms?: number };
   parameters: { schema: object };
   results: { schema: object };
 }
@@ -312,8 +312,8 @@ async function createAction(worker: Awaited<ReturnType<typeof startPluginProcess
   const action: Action = { id: randomUUID(), name: spec.name, slug: spec.slug, status: "pending", type: spec.type, specification_id: spec.id, link_id: target.id, parameters, results: {}, messages: [], created_by: USER_ID, managed: false, created_at: now, updated_at: now };
   actions.set(action.id, action);
   if (actions.size > ACTIONS_KEPT) actions.delete(actions.keys().next().value as string);
-  // An ephemeral action reaching `pending` notifies nobody: the plugin runs it with POST …/execute.
-  if (spec.annotations?.execution === "ephemeral") return Response.json(action);
+  // A sync action reaching `pending` notifies nobody: the plugin runs it with POST …/execute.
+  if (isSyncSpecification(spec)) return Response.json(action);
 
   const started = Date.now();
   // Delivered after the answer, as service-api's notification is: the plugin polls the action.
@@ -324,45 +324,56 @@ async function createAction(worker: Awaited<ReturnType<typeof startPluginProcess
   return Response.json(action);
 }
 
-const ANSWER_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
-const SEALED_FIELDS = ["ct", "epk", "iv", "v"];
-/** The answers the execute call accepts from the worker: `{ ok: true, sealed }` or `{ ok: false, code, sealed? }`. */
-function acceptedAnswer(answer: unknown): answer is { ok: boolean; code?: string; sealed?: Record<string, unknown> } {
-  if (!isObject(answer)) return false;
-  const sealedOk = (value: unknown) => isObject(value) && Object.keys(value).sort().join() === SEALED_FIELDS.join();
-  if (answer.ok === true) return Object.keys(answer).sort().join() === "ok,sealed" && sealedOk(answer.sealed);
-  if (answer.ok !== false || typeof answer.code !== "string" || !ANSWER_CODE.test(answer.code)) return false;
-  return Object.keys(answer).every((key) => ["ok", "code", "sealed"].includes(key)) && (answer.sealed === undefined || sealedOk(answer.sealed));
-}
 const executeError = (status: number, code: string, error: string, message: string) => new HttpError(status, code, error, message);
-/** The execute call's body, as the contract gives its route schema: the reply key alone, an X25519 public key in base64url. */
-const executeBody = ajv.compile({ type: "object", required: ["reply_key"], additionalProperties: false, properties: { reply_key: { type: "string", pattern: "^[A-Za-z0-9_-]{43}$" } } });
+/** The execute call's body, as the contract gives it: `execution_input`, optional, any JSON object of at most 4 KB serialized. */
+const executeBody = ajv.compile({ type: "object", additionalProperties: false, properties: { execution_input: { type: "object" } } });
+const EXECUTION_INPUT_MAX_BYTES = 4096;
+
+/** How a run ended: the action's status, and the results its caller gets. */
+interface Outcome {
+  status: "success" | "failed";
+  results: Record<string, unknown>;
+}
+const failedWith = (code: string): Outcome => ({ status: "failed", results: { error: { code } } });
 
 /**
- * `POST /link/:linkId/action/:id/execute` `{ reply_key }`, as the contract gives it: an ephemeral
- * action, by its creator, executed once. A body without a well-formed key is refused before anything
- * is read or written. The action moves `pending → in_progress` (the losing caller gets 409) with
- * `results.reply_key_sha256` stored in the same step, the worker gets the action's identifiers and
- * the reply key, and the action ends `success` or `failed` whatever happens, its answer handed back
- * here and nowhere else.
+ * The worker's answer, as service-api reads it: a top-level `error` object is a failure, whose other
+ * keys are kept only when they satisfy the specification's `results.schema`; anything else is the
+ * result, which must satisfy it as it is (this ajv neither coerces nor strips).
+ */
+function outcomeOf(answer: unknown, spec: ActionSpecification): Outcome {
+  const validate = validators.get(spec.id)!.results;
+  if (!isObject(answer)) return failedWith("invalid_output");
+  if (isObject(answer.error)) {
+    const { error, ...rest } = answer;
+    return typeof answer.error.code === "string" ? { status: "failed", results: validate(rest) ? { error, ...rest } : { error } } : failedWith("invalid_output");
+  }
+  return validate(answer) ? { status: "success", results: answer } : failedWith("invalid_output");
+}
+
+/**
+ * `POST /link/:linkId/action/:id/execute` `{ execution_input? }`, as the contract gives it: a sync
+ * action, by its creator, executed once. A refusal comes before anything is written. The action moves
+ * `pending → in_progress` (the losing caller gets 409) with its `execution_input` stored in the same
+ * step, the worker gets the action's identifiers, and from there the answer is always 200 with the
+ * finished action; its results are in this response and nowhere else.
  */
 async function executeAction(worker: Awaited<ReturnType<typeof startPluginProcess>>, linkId: string, actionId: string, body: Record<string, unknown>): Promise<Response> {
   if (!executeBody(body)) throw servicesError.validation(`body ${ajv.errorsText(executeBody.errors, { dataVar: "" })}`);
-  const replyKey = body.reply_key as string;
+  if (Buffer.byteLength(JSON.stringify(body.execution_input ?? {})) > EXECUTION_INPUT_MAX_BYTES) throw servicesError.validation(`body/execution_input must take at most ${EXECUTION_INPUT_MAX_BYTES} bytes`);
   const target = linkOf(linkId);
   if (!actionAccess(target.entity_nrn)) throw servicesError.authorization();
   const action = actionOf(linkId, actionId);
   const spec = SPECIFICATIONS.find((candidate) => candidate.id === action.specification_id)!;
-  if (spec.annotations?.execution !== "ephemeral") throw executeError(409, "ACTION_NOT_EPHEMERAL", "Conflict", `action ${actionId} is not ephemeral`);
-  if (action.created_by !== USER_ID) throw executeError(403, "NOT_ACTION_CREATOR", "Forbidden", "only the creator of an ephemeral action can execute it");
+  if (!isSyncSpecification(spec)) throw executeError(409, "ACTION_NOT_SYNC", "Conflict", `action ${actionId} is not synchronous`);
+  if (action.created_by !== USER_ID) throw executeError(403, "NOT_ACTION_CREATOR", "Forbidden", "only the creator of a synchronous action can execute it");
   if (action.status !== "pending") throw executeError(409, "ACTION_NOT_PENDING", "Conflict", `action ${actionId} is ${action.status}`);
   const started = new Date();
   // The conditional update: this process is single-threaded, so the first caller to get here wins,
-  // and its reply key is the one bound to the action.
-  Object.assign(action, { status: "in_progress", results: { reply_key_sha256: replyKeyDigest(replyKey) }, updated_at: started.toISOString() });
-  const end = (status: "success" | "failed") => Object.assign(action, { status, updated_at: new Date().toISOString() });
+  // and its execution input is the one the worker reads.
+  Object.assign(action, { status: "in_progress", results: isObject(body.execution_input) ? { execution_input: body.execution_input } : {}, updated_at: started.toISOString() });
   // As service-api: the specification's timeout_ms, or its default when it names none.
-  const timeoutMs = ephemeralTimeoutMs(spec);
+  const timeoutMs = syncTimeoutMs(spec);
   const delivery = {
     notification: {
       action: "service:action:execute",
@@ -371,8 +382,6 @@ async function executeAction(worker: Awaited<ReturnType<typeof startPluginProces
       entity_nrn: target.entity_nrn,
       created_by: action.created_by,
       requested_by: USER_ID,
-      parameters_digest: parametersDigest(action.parameters),
-      reply_key: replyKey,
       specification: { id: spec.id, slug: spec.slug },
       link: { id: target.id, entity_nrn: target.entity_nrn, specification: { id: LINK_SPECIFICATION_ID, slug: "database-user" } },
       service: { id: SERVICE_ID, specification: { slug: "postgres-db" } },
@@ -380,28 +389,31 @@ async function executeAction(worker: Awaited<ReturnType<typeof startPluginProces
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = new Promise<"timeout">((resolve) => (timer = setTimeout(() => resolve("timeout"), timeoutMs)));
-  let answer: unknown;
+  let outcome: Outcome;
   try {
     const response = await Promise.race([worker.execute(delivery), timedOut]);
-    if (response === "timeout") {
-      end("failed");
-      throw executeError(504, "EXECUTION_TIMEOUT", "Gateway Timeout", `the worker did not answer action ${actionId} within ${timeoutMs} ms`);
-    }
-    const stdout = (response.result?.data as { stdout?: unknown } | undefined)?.stdout;
-    answer = response.result?.success && typeof stdout === "string" ? JSON.parse(stdout) : undefined;
+    if (response === "timeout") outcome = failedWith("timeout");
+    else if (!response.result?.success) outcome = failedWith("dispatch_error");
+    else outcome = outcomeOf(parsed((response.result.data as { stdout?: unknown } | undefined)?.stdout), spec);
   } catch (error) {
-    if (error instanceof HttpError) throw error;
     console.error(`[stand-in] ${spec.slug} ${action.id}: execution not delivered (${error instanceof Error ? error.message : String(error)})`);
+    outcome = failedWith("dispatch_error");
   } finally {
     clearTimeout(timer);
   }
-  if (!acceptedAnswer(answer)) {
-    end("failed");
-    throw executeError(502, "EXECUTION_BAD_ANSWER", "Bad Gateway", `the worker gave no answer the execute call accepts for action ${actionId}`);
+  const code = isObject(outcome.results.error) ? outcome.results.error.code : undefined;
+  Object.assign(action, { status: outcome.status, results: code === undefined ? {} : { error: { code } }, updated_at: new Date().toISOString() });
+  console.error(`[stand-in] ${spec.slug} ${action.id}: executed, ${action.status}${code === undefined ? "" : ` (${String(code)})`} in ${Date.now() - started.getTime()} ms`);
+  return Response.json({ ...action, results: outcome.results });
+}
+
+/** The worker's stdout as the agent's API hands it over: parsed when it is JSON. */
+function parsed(stdout: unknown): unknown {
+  try {
+    return typeof stdout === "string" ? JSON.parse(stdout) : undefined;
+  } catch {
+    return undefined;
   }
-  end(answer.ok ? "success" : "failed");
-  console.error(`[stand-in] ${spec.slug} ${action.id}: executed, ${action.status}${answer.code ? ` (${answer.code})` : ""} in ${Date.now() - started.getTime()} ms`);
-  return Response.json({ status: action.status, result: answer });
 }
 
 function actionOf(linkId: string, actionId: string): Action {

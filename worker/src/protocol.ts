@@ -8,10 +8,10 @@
  * (readAction.ts). The parameters' rules are here, as the action specifications declare them
  * (postgres-db/specs/links/database-user/actions/*.json.tpl).
  *
- * A specification that declares `"annotations": { "execution": "ephemeral", "timeout_ms": … }` is run
- * once through `POST /link/{id}/action/{id}/execute` and answered in that call (ephemeral.ts). Its
- * parameters are the same without `reply_key`: the key comes with the execute call, and service-api
- * binds it to the action then.
+ * A specification that declares `"annotations": { "execution": "sync", "persist_result": false, … }` is
+ * run once through `POST /link/{id}/action/{id}/execute` and answered in that call (syncAction.ts). Its
+ * parameters are the same without `reply_key`: the key comes with the execute call, as its
+ * `execution_input`.
  */
 /** The read actions of the link: one per operation of the explorer that reads. */
 export const READ_ACTIONS = ["describe-database", "run-query"] as const;
@@ -40,8 +40,8 @@ export const READ_PARAMETERS: Record<ReadActionSlug, string[]> = {
   "run-query": ["sql", "limit", "reply_key"],
 };
 
-/** The parameters each ephemeral read declares: no `reply_key`, which comes with the execute call (ephemeral.ts). */
-export const EPHEMERAL_READ_PARAMETERS: Record<ReadActionSlug, string[]> = {
+/** The parameters each sync read declares: no `reply_key`, which comes with the execute call (syncAction.ts). */
+export const SYNC_READ_PARAMETERS: Record<ReadActionSlug, string[]> = {
   "describe-database": [],
   "run-query": ["sql", "limit"],
 };
@@ -98,29 +98,32 @@ export function parseReadParameters(slug: ReadActionSlug, raw: unknown): ReadPar
 }
 
 /**
- * The parameters of an ephemeral read action, checked as its specification declares them. They
+ * The parameters of a sync read action, checked as its specification declares them. They
  * hold no reply key: one is refused like any other field the specification does not declare.
  */
-export function parseEphemeralReadParameters(slug: ReadActionSlug, raw: unknown): QueryParameters {
-  return queryParameters(slug, declaredFields(raw, EPHEMERAL_READ_PARAMETERS[slug]));
+export function parseSyncReadParameters(slug: ReadActionSlug, raw: unknown): QueryParameters {
+  return queryParameters(slug, declaredFields(raw, SYNC_READ_PARAMETERS[slug]));
 }
 
-/** The annotation value of a specification whose actions run through the execute call (ephemeral.ts). */
-export const EPHEMERAL = "ephemeral";
-/** The most `timeout_ms` service-api accepts on an ephemeral specification. */
-export const EPHEMERAL_TIMEOUT_MAX_MS = 25_000;
-/** How long service-api waits for the answer when an ephemeral specification names no `timeout_ms`. */
-export const EPHEMERAL_TIMEOUT_DEFAULT_MS = 15_000;
+/** The most `timeout_ms` service-api accepts on a sync specification: the limit of one synchronous call. */
+export const SYNC_TIMEOUT_MAX_MS = 22_000;
+/** How long service-api waits for the answer when a sync specification names no `timeout_ms`. */
+export const SYNC_TIMEOUT_DEFAULT_MS = 15_000;
 
 const annotationsOf = (specification: { annotations?: unknown } | undefined) => (isRecord(specification?.annotations) ? specification.annotations : {});
 
-/** Whether an action specification declares `annotations.execution: "ephemeral"`. */
-export function isEphemeral(specification: { annotations?: unknown } | undefined): boolean {
-  return annotationsOf(specification).execution === EPHEMERAL;
+/** Whether an action specification declares `annotations.execution: "sync"`: its actions run only through the execute call, never from a notification. */
+export function isSyncSpecification(specification: { annotations?: unknown } | undefined): boolean {
+  return annotationsOf(specification).execution === "sync";
 }
 
-/** How long service-api waits for an ephemeral action's answer: its `annotations.timeout_ms`, never more than the most it accepts, or service-api's default. */
-export function ephemeralTimeoutMs(specification: { annotations?: unknown } | undefined): number {
+/** Whether it is one the execute route answers (syncAction.ts): sync, and its result not persisted. */
+export function isSyncReadSpecification(specification: { annotations?: unknown } | undefined): boolean {
+  return isSyncSpecification(specification) && annotationsOf(specification).persist_result === false;
+}
+
+/** How long service-api waits for a sync action's answer: its `annotations.timeout_ms`, never more than the most it accepts, or service-api's default. */
+export function syncTimeoutMs(specification: { annotations?: unknown } | undefined): number {
   const value = annotationsOf(specification).timeout_ms;
-  return typeof value === "number" && Number.isInteger(value) && value > 0 ? Math.min(value, EPHEMERAL_TIMEOUT_MAX_MS) : EPHEMERAL_TIMEOUT_DEFAULT_MS;
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? Math.min(value, SYNC_TIMEOUT_MAX_MS) : SYNC_TIMEOUT_DEFAULT_MS;
 }

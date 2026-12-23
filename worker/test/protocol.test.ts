@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import Ajv from "ajv";
 import { DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_STATEMENT_TIMEOUT_MS } from "../src/postgres";
-import { CommandError, DEFAULT_LIMIT, EPHEMERAL_READ_PARAMETERS, EPHEMERAL_TIMEOUT_DEFAULT_MS, EPHEMERAL_TIMEOUT_MAX_MS, LIMIT_MAX, READ_ACTIONS, SQL_MAX, ephemeralTimeoutMs, isEphemeral, parseEphemeralReadParameters, parseReadParameters } from "../src/protocol";
+import { CommandError, DEFAULT_LIMIT, LIMIT_MAX, READ_ACTIONS, SQL_MAX, SYNC_READ_PARAMETERS, SYNC_TIMEOUT_DEFAULT_MS, SYNC_TIMEOUT_MAX_MS, isSyncReadSpecification, isSyncSpecification, parseReadParameters, parseSyncReadParameters, syncTimeoutMs } from "../src/protocol";
+import { createReplyKey, seal } from "../src/seal";
 
 const REPLY_KEY = "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM";
 
@@ -61,22 +62,22 @@ describe("protocol: a read action's parameters", () => {
   });
 });
 
-describe("protocol: an ephemeral read action's parameters", () => {
+describe("protocol: a sync read action's parameters", () => {
   test("they hold no reply key: it comes with the execute call", () => {
-    expect(parseEphemeralReadParameters("describe-database", {})).toEqual({});
-    expect(parseEphemeralReadParameters("describe-database", null)).toEqual({});
-    expect(parseEphemeralReadParameters("run-query", { sql: "select 1" })).toEqual({ sql: "select 1", limit: DEFAULT_LIMIT });
-    expect(parseEphemeralReadParameters("run-query", { sql: "select 1", limit: 5 })).toEqual({ sql: "select 1", limit: 5 });
+    expect(parseSyncReadParameters("describe-database", {})).toEqual({});
+    expect(parseSyncReadParameters("describe-database", null)).toEqual({});
+    expect(parseSyncReadParameters("run-query", { sql: "select 1" })).toEqual({ sql: "select 1", limit: DEFAULT_LIMIT });
+    expect(parseSyncReadParameters("run-query", { sql: "select 1", limit: 5 })).toEqual({ sql: "select 1", limit: 5 });
   });
 
   test("a reply key among them is refused like any field the specification does not declare", () => {
-    expect(refusal(() => parseEphemeralReadParameters("describe-database", { reply_key: REPLY_KEY }))).toMatchObject({ status: 400, code: "BAD_REQUEST", message: "unexpected parameter(s): reply_key" });
-    expect(refusal(() => parseEphemeralReadParameters("run-query", { sql: "select 1", reply_key: REPLY_KEY }))).toMatchObject({ status: 400, code: "BAD_REQUEST", message: "unexpected parameter(s): reply_key" });
+    expect(refusal(() => parseSyncReadParameters("describe-database", { reply_key: REPLY_KEY }))).toMatchObject({ status: 400, code: "BAD_REQUEST", message: "unexpected parameter(s): reply_key" });
+    expect(refusal(() => parseSyncReadParameters("run-query", { sql: "select 1", reply_key: REPLY_KEY }))).toMatchObject({ status: 400, code: "BAD_REQUEST", message: "unexpected parameter(s): reply_key" });
   });
 
   test("the statement and the limit follow the same rules as a durable read's", () => {
     for (const parameters of [{}, { sql: "" }, { sql: "x".repeat(SQL_MAX + 1) }, { sql: "select 1", limit: 0 }, { sql: "select 1", limit: LIMIT_MAX + 1 }, "select 1"]) {
-      expect(refusal(() => parseEphemeralReadParameters("run-query", parameters))).toMatchObject({ status: 400, code: "BAD_REQUEST" });
+      expect(refusal(() => parseSyncReadParameters("run-query", parameters))).toMatchObject({ status: 400, code: "BAD_REQUEST" });
     }
   });
 });
@@ -91,33 +92,50 @@ describe("the action specifications the service publishes", () => {
     expect(read("run-statement")).toMatchObject({ slug: "run-statement", type: "custom", retryable: false, parallelize: true });
   });
 
-  test("each read is an ephemeral custom action that runs in parallel and is never retried, declaring exactly the worker's parameters", () => {
+  test("each read is a sync custom action whose result is not persisted; it runs in parallel and is never retried, declaring exactly the worker's parameters", () => {
     for (const slug of READ_ACTIONS) {
       const spec = read(slug);
       expect(spec).toMatchObject({ slug, type: "custom", retryable: false, parallelize: true });
       expect(spec.parameters.schema.additionalProperties).toBe(false);
-      expect(Object.keys(spec.parameters.schema.properties).sort()).toEqual([...EPHEMERAL_READ_PARAMETERS[slug]].sort());
-      expect(spec.parameters.schema.uiSchema.elements.map((element: { scope: string }) => element.scope)).toEqual(EPHEMERAL_READ_PARAMETERS[slug].map((field) => `#/properties/${field}`));
+      expect(Object.keys(spec.parameters.schema.properties).sort()).toEqual([...SYNC_READ_PARAMETERS[slug]].sort());
+      expect(spec.parameters.schema.uiSchema.elements.map((element: { scope: string }) => element.scope)).toEqual(SYNC_READ_PARAMETERS[slug].map((field) => `#/properties/${field}`));
       // The reply key comes with the execute call, not as a parameter.
       expect(spec.parameters.schema.properties.reply_key).toBeUndefined();
       expect(spec.parameters.schema.required).not.toContain("reply_key");
       expect(JSON.stringify(spec.parameters)).not.toContain("reply_key");
-      // Answered in the execute call and never stored: nothing to declare.
-      expect(spec.results).toEqual({ schema: {}, values: {} });
-      expect(spec.annotations).toEqual({ execution: "ephemeral", timeout_ms: 20000 });
+      expect(spec.annotations).toEqual({ execution: "sync", persist_result: false, timeout_ms: 20000 });
       expect(spec.execution).toBeUndefined();
-      expect(isEphemeral(spec)).toBe(true);
+      expect(isSyncReadSpecification(spec)).toBe(true);
     }
     // Writes stay durable: their outcome is kept on the action.
     expect(read("run-statement")).toMatchObject({ slug: "run-statement", type: "custom", retryable: false, annotations: {} });
-    expect(isEphemeral(read("run-statement"))).toBe(false);
+    expect(isSyncSpecification(read("run-statement"))).toBe(false);
+  });
+
+  test("the service's own actions stay async", () => {
+    for (const slug of ["run-ddl-query", "run-dml-query"]) {
+      expect(isSyncSpecification(JSON.parse(readFileSync(join(import.meta.dir, `../../postgres-db/specs/actions/${slug}.json.tpl`), "utf8")))).toBe(false);
+    }
+  });
+
+  test("the reads' results schema accepts a sealed answer, and nothing that was not sealed", () => {
+    const sealed = seal(createReplyKey().replyKey, "act-1", { ok: true, data: { rows: [] } });
+    const strict = new Ajv();
+    for (const slug of READ_ACTIONS) {
+      const valid = strict.compile(read(slug).results.schema);
+      expect(valid({ sealed })).toBe(true);
+      const { ct, ...withoutCt } = sealed;
+      for (const answer of [{}, { rows: [["x"]] }, { sealed, rows: [["x"]] }, { sealed: { ...sealed, note: "x" } }, { sealed: withoutCt }, { sealed: { ...sealed, v: 2 } }, { sealed: { ...sealed, v: "1" } }, { sealed: { ...sealed, ct: `${ct} in clear` } }, { sealed: "x" }]) {
+        expect([slug, JSON.stringify(answer), valid(answer)]).toEqual([slug, JSON.stringify(answer), false]);
+      }
+    }
   });
 
   test("the reads' timeout is under the most service-api accepts, and leaves room for the worker's own limits", () => {
     for (const slug of READ_ACTIONS) {
       const timeoutMs = read(slug).annotations.timeout_ms;
-      expect(ephemeralTimeoutMs(read(slug))).toBe(timeoutMs);
-      expect(timeoutMs).toBeLessThan(EPHEMERAL_TIMEOUT_MAX_MS);
+      expect(syncTimeoutMs(read(slug))).toBe(timeoutMs);
+      expect(timeoutMs).toBeLessThan(SYNC_TIMEOUT_MAX_MS);
       expect(timeoutMs).toBeGreaterThan(DEFAULT_STATEMENT_TIMEOUT_MS + DEFAULT_CONNECT_TIMEOUT_MS);
     }
   });
@@ -139,7 +157,7 @@ describe("the action specifications the service publishes", () => {
     for (const parameters of cases) {
       let accepted = true;
       try {
-        parseEphemeralReadParameters("run-query", parameters);
+        parseSyncReadParameters("run-query", parameters);
       } catch {
         accepted = false;
       }
@@ -152,7 +170,7 @@ describe("the action specifications the service publishes", () => {
     for (const parameters of [{}, { reply_key: REPLY_KEY }, { schema: "public" }]) {
       let accepted = true;
       try {
-        parseEphemeralReadParameters("describe-database", parameters);
+        parseSyncReadParameters("describe-database", parameters);
       } catch {
         accepted = false;
       }
@@ -160,12 +178,19 @@ describe("the action specifications the service publishes", () => {
     }
   });
 
-  test("the annotations: only execution ephemeral counts; a timeout above the most service-api accepts is that most, and none is service-api's default", () => {
-    for (const annotations of [undefined, null, {}, { execution: "durable" }, { execution: true }, "ephemeral", ["ephemeral"]]) expect(isEphemeral({ annotations })).toBe(false);
-    expect(isEphemeral(undefined)).toBe(false);
-    expect([EPHEMERAL_TIMEOUT_DEFAULT_MS, EPHEMERAL_TIMEOUT_MAX_MS]).toEqual([15000, 25000]);
-    expect(ephemeralTimeoutMs({ annotations: { execution: "ephemeral", timeout_ms: 20000 } })).toBe(20000);
-    for (const timeout_ms of [25001, 60000]) expect(ephemeralTimeoutMs({ annotations: { execution: "ephemeral", timeout_ms } })).toBe(EPHEMERAL_TIMEOUT_MAX_MS);
-    for (const timeout_ms of [undefined, 0, -1, 1.5, "20000"]) expect(ephemeralTimeoutMs({ annotations: { execution: "ephemeral", timeout_ms } })).toBe(EPHEMERAL_TIMEOUT_DEFAULT_MS);
+  test("the annotations: only execution sync counts, and a read only with persist_result false; a timeout above the most service-api accepts is that most, and none is service-api's default", () => {
+    for (const annotations of [undefined, null, {}, { execution: "async" }, { execution: true }, { persist_result: false }, "sync", ["sync"]]) {
+      expect([isSyncSpecification({ annotations }), isSyncReadSpecification({ annotations })]).toEqual([false, false]);
+    }
+    expect([isSyncSpecification(undefined), isSyncReadSpecification(undefined)]).toEqual([false, false]);
+    for (const persist_result of [undefined, true, null, "false", 0]) {
+      const specification = { annotations: { execution: "sync", persist_result } };
+      expect([isSyncSpecification(specification), isSyncReadSpecification(specification)]).toEqual([true, false]);
+    }
+    expect(isSyncReadSpecification({ annotations: { execution: "sync", persist_result: false } })).toBe(true);
+    expect([SYNC_TIMEOUT_DEFAULT_MS, SYNC_TIMEOUT_MAX_MS]).toEqual([15000, 22000]);
+    expect(syncTimeoutMs({ annotations: { execution: "sync", timeout_ms: 20000 } })).toBe(20000);
+    for (const timeout_ms of [22001, 60000]) expect(syncTimeoutMs({ annotations: { execution: "sync", timeout_ms } })).toBe(SYNC_TIMEOUT_MAX_MS);
+    for (const timeout_ms of [undefined, 0, -1, 1.5, "20000"]) expect(syncTimeoutMs({ annotations: { execution: "sync", timeout_ms } })).toBe(SYNC_TIMEOUT_DEFAULT_MS);
   });
 });

@@ -7,32 +7,31 @@ link, and runs the postgres-db bash entrypoint for every other command, as worke
 operation is a link action** of that link (a custom action of the link specification, `database-user` of `postgres-db`):
 the plugin creates it, service-api notifies the agent, the agent hands it to this worker, and the worker reports on the
 action itself. No catalog specification, entity or execution is involved. The link action flow and the sealed results
-are the same as the S3 browser worker's. The two reads are ephemeral link actions: executed once by the plugin and
-answered in that call, never reported on the action (see [below](#the-reads-are-ephemeral-srcephemeralts)).
+are the same as the S3 browser worker's. The two reads are synchronous link actions: executed once by the plugin and
+answered in that call, their result never stored (see [below](#the-reads-are-synchronous-srcsyncactionts)).
 
 It answers four routes, tried in order:
 
 | Route ([`src/plugin.ts`](src/plugin.ts)) | Takes | Does |
 |---|---|---|
-| `ephemeral-read` ([`src/ephemeral.ts`](src/ephemeral.ts)) | every `action: "service:action:execute"` delivery: an ephemeral `describe-database` or `run-query` | reads the database READ ONLY and answers on stdout, **sealed** to the reply key the execute call bound to the action; writes nothing |
-| `read-action` ([`src/readAction.ts`](src/readAction.ts)) | a link action whose `specification.slug` is `describe-database` or `run-query` | reads the database READ ONLY and stores the answer on the action, **sealed** to the requester; leaves an ephemeral one alone |
+| `sync-action` ([`src/syncAction.ts`](src/syncAction.ts)) | every `action: "service:action:execute"` delivery: a sync `describe-database` or `run-query` | reads the database READ ONLY and answers on stdout, **sealed** to the reply key the execute call stored on the action; writes nothing |
+| `read-action` ([`src/readAction.ts`](src/readAction.ts)) | a link action whose `specification.slug` is `describe-database` or `run-query` | reads the database READ ONLY and stores the answer on the action, **sealed** to the requester; leaves a sync one alone |
 | `run-statement` ([`src/statement.ts`](src/statement.ts)) | a link action whose `specification.slug` is `run-statement` | runs one write, committed, and stores what it did (never rows) |
 | `execute` ([`src/bridge.ts`](src/bridge.ts)) | everything else: the postgres-db service and link actions, any other command | on the service's pin, the **postgres-db bash entrypoint**, run exactly as worker-bridge v2.0.7 runs it ([The bash route](#the-bash-route)); on the query explorer's pin, nothing: `ignored` (`SQL_BROWSER_ONLY`) |
 
 The first matches by its action alone and the next two by `specification.slug` alone, and they run only on a worker
 with a connection resolver (`SQL_BROWSER_RESOLVER`, see [Two pins of one image](#two-pins-of-one-image)); a worker
-without one answers the next two `ignored` (`SQL_BROWSER_NOT_CONFIGURED`) and an execution `{ ok: false, code:
-"SQL_BROWSER_NOT_CONFIGURED" }`, without a single request. One of the next two without a string `id` or a `link.id` is
+without one answers the next two `ignored` (`SQL_BROWSER_NOT_CONFIGURED`) and an execution `{ error: { code:
+"SQL_BROWSER_NOT_CONFIGURED" } }`, without a single request. One of the next two without a string `id` or a `link.id` is
 answered `ignored` by its route without a request. None of the three ever reaches bash, and a worker with a resolver
 runs no bash at all. What the two durable routes hand the agent (their stdout) is a summary: `{ action_id, status:
-success | failed | ignored, code?, message }`, never the statement, the rows or the database's words. The ephemeral
-route's stdout is its sealed answer (see [below](#the-reads-are-ephemeral-srcephemeralts)).
+success | failed | ignored, code?, message }`, never the statement, the rows or the database's words. The sync
+route's stdout is its sealed answer (see [below](#the-reads-are-synchronous-srcsyncactionts)).
 
 ```
 src/index.ts       environment → resolver (or none) → createWorker → main (describe, exec or gRPC serve)
 src/plugin.ts      definePlugin: the four routes; keeps the delivered document for the bash route
-src/ephemeral.ts   the reads as ephemeral actions: verified against service-api, answered on stdout, sealed
-src/digest.ts      the parameters digest an execute delivery carries, and the reply key digest the action holds
+src/syncAction.ts  the reads as sync actions: verified against service-api, answered on stdout, sealed
 src/bridge.ts      the bash entrypoint: worker-bridge's command line, environment and answer
 src/readAction.ts  describe-database and run-query: verify, claim, authz, run, seal, report
 src/statement.ts   run-statement: verify, claim (with settle), authz, run, report
@@ -110,63 +109,65 @@ the link specification's action specifications, cached for an hour; the envelope
 approval configured on `service:action:create` holds the action in `pending_create`; the worker leaves it alone and runs
 it on the notification that follows the approval (`pending`).
 
-## The reads are ephemeral (`src/ephemeral.ts`)
+## The reads are synchronous (`src/syncAction.ts`)
 
-`describe-database` and `run-query` declare `"annotations": { "execution": "ephemeral", "timeout_ms": 20000 }`. Their
-parameters hold no `reply_key`, and their results schema is empty: an ephemeral action is executed once and its answer
-is never stored. service-api notifies nobody when one reaches `pending` (at once, or after its approval). Its creator
-executes it, from any tab and at any later time, with a key pair made for that one call, and the answer comes back in
-that call:
+`describe-database` and `run-query` declare
+`"annotations": { "execution": "sync", "persist_result": false, "timeout_ms": 20000 }`. Their parameters hold no
+`reply_key`. A sync action is executed once and answered in that call; with `persist_result: false` its result is never
+stored. service-api notifies nobody when one reaches `pending` (at once, or after its approval). Its creator executes
+it, from any tab and at any later time, with a key pair made for that one call:
 
 ```
 plugin ── POST /link/{id}/action { specification_id, parameters } ──▶ service-api: pending | pending_create (approval)
-plugin ── POST /link/{id}/action/{actionId}/execute { reply_key } ──▶ service-api: the creator? pending → in_progress (one caller wins),
-          results { reply_key_sha256 } stored in the same step
+plugin ── POST /link/{id}/action/{actionId}/execute { execution_input: { reply_key } } ──▶ service-api: the creator?
+          pending → in_progress (one caller wins), results { execution_input } stored in the same step
 service-api ── notification (source service), sync, one responder, response not stored ──▶ agent ──▶ this worker
 worker ── GET the action, the link and its action specifications; GET /authz ──▶ service-api
 worker ── resolveConnection(link) ──▶ PostgreSQL (READ ONLY, as below)
-worker ── stdout { ok: true, sealed } | { ok: false, code, sealed? } ──▶ agent ──▶ service-api: success | failed ──▶ plugin
+worker ── stdout { sealed } | { error: { code }, sealed? } ──▶ agent ──▶ service-api: success | failed
+service-api ── 200, the finished action with that answer as its results ──▶ plugin
 ```
 
-`reply_key` is an X25519 public key in base64url without padding (`^[A-Za-z0-9_-]{43}$`). `reply_key_sha256` is the
-sha256, in lowercase hex, of its 43 characters as the execute call received them ([`src/digest.ts`](src/digest.ts)):
-storing it with the move to `in_progress` binds the reply key to the action, so a delivery cannot choose another key.
-Nothing else is written to an ephemeral action's `results`.
+`reply_key` is an X25519 public key in base64url without padding (`^[A-Za-z0-9_-]{43}$`). service-api never reads inside
+`execution_input`: it serves it on the action, verbatim, while the action is `in_progress`, and the worker reads the key
+there. Once the action ends, its stored results are `{}`, or `{ error: { code } }` when it failed.
 
-The delivery carries identifiers (`id`, `link.id`, `specification.slug`, `created_by`, `requested_by`,
-`parameters_digest`, the specification ids and slugs) and the execute call's `reply_key`, never the parameters. Per
-delivery, failing closed:
+A top-level `error` object in the answer makes it a failure; anything else is the result, which service-api checks
+strictly against the specification's `results.schema`. The reads' schema requires `sealed` (`v`, `epk`, `iv`, `ct`) and
+refuses any other key at both levels, so an answer that was not sealed is refused (`invalid_output`). The answer is text
+on the worker's stdout: for the SDK and the agent, one with `error` is still a command that succeeded.
 
-1. Every `action: "service:action:execute"` is the `ephemeral-read` route's, whatever its slug: none reaches a durable
-   route. A delivery without a well-formed action id, link id, slug, `requested_by`, digest or `reply_key` is
-   `BAD_REQUEST`, with no call. The action id is taken in this process before the first await (`ALREADY_TAKEN`).
+The delivery carries identifiers only (`id`, `link.id`, `specification.slug`, `created_by`, `requested_by`, the
+specification ids and slugs), never the parameters nor the execution input. Per delivery, failing closed:
+
+1. Every `action: "service:action:execute"` is the `sync-action` route's, whatever its slug: none reaches a durable
+   route. A delivery without a well-formed action id, link id, slug or `requested_by` is `BAD_REQUEST`, with no call.
+   The action id is taken in this process before the first await (`ALREADY_TAKEN`).
 2. `GET /link/{id}/action/{id}`, never cached: the action is this link's and `in_progress`
-   (`ACTION_NOT_IN_PROGRESS`: a second execute after the first ended is refused here); its `created_by` is the
-   delivery's `requested_by` (`NOT_ACTION_CREATOR`); the sha256 of the canonical JSON of its parameters, as that `GET`
-   returns them ([`src/digest.ts`](src/digest.ts), `safe-stable-stringify` as service-api), is the delivery's
-   `parameters_digest` (`PARAMETERS_MISMATCH`); its `results.reply_key_sha256` is the sha256 of the delivery's
-   `reply_key` (`REPLY_KEY_MISMATCH`, also when the action holds no such digest).
+   (`ACTION_NOT_IN_PROGRESS`: a delivery repeated after the first ended is refused here); its `created_by` is the
+   delivery's `requested_by` (`NOT_ACTION_CREATOR`).
 3. Its specification is one of the link specification's reads, the slug the delivery names (`NOT_A_READ_ACTION`), and
-   ephemeral (`ACTION_NOT_EPHEMERAL`). The link specification's action specifications are cached for an hour; when the
-   cached list does not hold the specification as ephemeral it is read again, once, before either refusal, so one
-   created or made ephemeral since is found. Its `updated_at` (when it moved to `in_progress`) is no older than the
-   specification's `timeout_ms` (15 s when it names none, as service-api) plus 5 s for clock skew, and no more than 5 s ahead
-   (`EXECUTION_EXPIRED`): an action left `in_progress` is never answered later. The link is active or updating
-   (`LINK_NOT_READY`); the parameters follow the read's rules and the reply key is usable (`BAD_REQUEST`).
+   declares `execution: sync` and `persist_result: false` (`ACTION_NOT_SYNC`). The link specification's action
+   specifications are cached for an hour; when the cached list does not hold the specification as such it is read
+   again, once, before either refusal, so one created or changed since is found. Its `updated_at` (when it moved to
+   `in_progress`) is no older than the specification's `timeout_ms` (15 s when it names none, 22 s at most, as
+   service-api) plus 5 s for clock skew, and no more than 5 s ahead (`EXECUTION_EXPIRED`): an action left `in_progress`
+   is never answered later. The link is active or updating (`LINK_NOT_READY`); the parameters follow the read's rules
+   and `results.execution_input.reply_key` is a usable key (`BAD_REQUEST`).
 4. `/authz` (`service:link:read` for the creator), then the database exactly as a durable read (classified, READ ONLY,
    the same caps). Its limits sit under the 20 s timeout: 3 s to connect, 10 s of `statement_timeout`. service-api
    stops waiting at `timeout_ms` and ends the action `failed`, so the database step gets only what is left of it,
    counted from the earlier of `updated_at` and the delivery's arrival, less 2 s for the answer to travel back. With
    nothing left by then the read is `EXECUTION_EXPIRED`; with no turn on the database while it lasts, `WORKER_BUSY`;
    neither touches the database. A read still running when it is up is stopped (`QUERY_TIMEOUT`).
-5. The answer is sealed (seal v1, bound to the action id) to the delivery's `reply_key`, the one step 2 found bound to
-   the action. The plugin opens it with the private half of that key pair and then drops it.
+5. The answer is sealed (seal v1, bound to the action id) to the action's reply key. The plugin opens it with the
+   private half of that key pair and then drops it.
 
-`code` is the worker's own (`QUERY_FAILED`, `WRITE_STATEMENT`, …), always `^[A-Z][A-Z0-9_]{0,63}$`. A refusal in steps
-1–3 carries the code alone; from step 4 on, the details (the database's words, SQLSTATE, position) are only in `sealed`.
-The worker never PATCHes an ephemeral action and never writes its results. Both durable routes leave an action whose
-specification is ephemeral alone (`ACTION_IS_EPHEMERAL`, `ignored`, nothing written). A read whose specification is
-not ephemeral still runs through the durable route below.
+`error.code` is the worker's own (`QUERY_FAILED`, `WRITE_STATEMENT`, …), always `^[A-Z][A-Z0-9_]{0,63}$`. A refusal in
+steps 1–3 carries the code alone; from step 4 on, the details (the database's words, SQLSTATE, position) are only in
+`sealed`, never beside the code. The worker never PATCHes a sync action. Both durable routes leave an action whose
+specification is `sync` alone, its result persisted or not (`ACTION_IS_SYNC`, `ignored`, nothing written). A read whose
+specification is not `sync` still runs through the durable route below.
 
 ## The actions
 
@@ -175,15 +176,15 @@ several actions of one link do not wait for each other. That includes `run-state
 write waiting for its approval (or left `in_progress`) would block every other write of the link. PostgreSQL already runs concurrent statements safely, each in its own
 transaction; what parallel writes give up is an order between them, which an approval never guaranteed anyway. Their specifications are
 [`postgres-db/specs/links/database-user/actions/`](../postgres-db/specs/links/database-user/actions); every parameter schema refuses fields it does not
-declare. As ephemeral actions the reads take no `reply_key` parameter: the key comes with the execute call. A read
-whose specification is not ephemeral declares `reply_key` among its parameters, which is where the durable route below
+declare. As sync actions the reads take no `reply_key` parameter: the key comes with the execute call. A read
+whose specification is not sync declares `reply_key` among its parameters, which is where the durable route below
 reads it.
 
 In the worker, at most `SQL_BROWSER_MAX_CONCURRENT_REQUESTS` (8) of them hold a connection at once, whatever the link:
 the others wait their turn, in order of arrival, for as long as one request may take (the deadline: the connect
 timeout, two statement timeouts and 5 s, 28 s by default). One that gets no turn by then fails with `WORKER_BUSY`
-without touching the database. A request's own deadline starts once it has its turn. An ephemeral read waits and
-runs no longer than its execution has left ([above](#the-reads-are-ephemeral-srcephemeralts), step 4).
+without touching the database. A request's own deadline starts once it has its turn. A sync read waits and
+runs no longer than its execution has left ([above](#the-reads-are-synchronous-srcsyncactionts), step 4).
 
 ### `describe-database` — no parameters
 
@@ -342,7 +343,7 @@ so no other library is used. The key and the AAD bind a sealed result to its act
 - the parameters: the SQL text of `run-query`, its `limit` and, on a durable read, the `reply_key` (a public key:
   harmless). The SQL cannot be a secret parameter: service-api masks secrets on every `GET` of an action, so the worker
   could no longer read it back to verify it;
-- on an ephemeral read, `results.reply_key_sha256` and nothing else in `results` (the digest of a public key);
+- on a sync read, `results.execution_input` while it runs (the `reply_key`), and `results.error.code` if it failed;
 - `created_by`, the timestamps, the status, the claim token;
 - a generic message (`run-query started`, `the query ran; the result is sealed to the requester`,
   `run-query failed: <CODE>`), and `results.error.code` when it failed.
@@ -437,7 +438,7 @@ bun run lint
 Run one action through the real worker against the local database, with nullplatform replaced by a stand-in that lives
 for that one run ([`dev/run.ts`](dev/run.ts): token, the action, the link and its action specifications, authz granted,
 the worker's PATCHes merged). A read runs as its execute call does: the action `in_progress` with a fresh reply key
-bound to it, and a `service:action:execute` delivery. Its sealed answer is printed opened, as the plugin opens it:
+in `results.execution_input`, and a `service:action:execute` delivery. Its sealed answer is printed opened, as the plugin opens it:
 
 ```bash
 bun dev/run.ts describe-database
@@ -448,9 +449,9 @@ bun run build && SQL_BROWSER_DEV_WORKER=./dist/worker bun dev/run.ts run-query "
 
 Serve the query explorer plugin's real backend, with no organization ([`dev/serve.ts`](dev/serve.ts)): a stand-in for
 service-api that stays up. It answers the plugin (a service's links, their applications, the link specification's action
-specifications, `POST` and `GET` of link actions, and `POST …/execute` `{ reply_key }` for an ephemeral read, which
-stores `results.reply_key_sha256` as it moves the action to `in_progress`) and, for each durable action created or
-ephemeral one executed, hands it to this worker, started once as the agent starts it (gRPC); it answers the worker's
+specifications, `POST` and `GET` of link actions, and `POST …/execute` `{ execution_input }` for a sync read, which
+answers the finished action and keeps none of its result) and, for each durable action created or
+sync one executed, hands it to this worker, started once as the agent starts it (gRPC); it answers the worker's
 own calls (token, action GET and PATCH, link, action specifications, authz). Parameters are validated against the service's action specifications, a non-active link is refused as
 service-api refuses it (`Only active links can execute custom actions`), and a `run-statement` waits for the last one
 to end. What could not be taken from code is marked `UNVERIFIED` in the file.

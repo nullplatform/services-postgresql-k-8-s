@@ -1,11 +1,11 @@
 /**
  * The image's worker: one plugin, four routes, tried in order.
  *
- *   1. ephemeral-read: every `service:action:execute` delivery, the synchronous execution of an
- *      ephemeral read (ephemeral.ts), answered on stdout in the same call, sealed to the reply key
- *      the execute call bound to the action; never a PATCH, and never another route, whatever its slug.
+ *   1. sync-action: every `service:action:execute` delivery, the synchronous execution of a read
+ *      (syncAction.ts), answered on stdout in the same call, sealed to the reply key the execute call
+ *      stored on the action; never a PATCH, and never another route, whatever its slug.
  *   2. read-action: `describe-database` and `run-query` (readAction.ts) when their specification is
- *      not ephemeral, its result sealed to the browser tab that asked for it.
+ *      not sync, its result sealed to the browser tab that asked for it.
  *   3. run-statement: the link's `run-statement` action (statement.ts), every write, run and reported
  *      on the action once service-api (and any approval configured for it) let it through.
  *   4. execute: everything else (the postgres-db service's own service and link actions, and any
@@ -13,7 +13,7 @@
  *
  * The first matches by its action alone and the next two by `specification.slug` alone, whether or
  * not this worker runs the query explorer: a worker without a connection resolver answers them with
- * `leaveEphemeralAlone` and `leaveAlone`, and a notification without a valid action id or link is
+ * `leaveSyncAlone` and `leaveAlone`, and a notification without a valid action id or link is
  * answered `ignored` by the route's handler, so none of the three ever reaches bash. Each pin runs
  * only its own commands:
  *
@@ -27,9 +27,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { definePlugin, execute, type Plugin, type Route } from "@nullplatform/plugin";
 import { type BridgeConfig, type Mirror, type Spawn, runEntrypoint } from "./bridge";
-import { type EphemeralAnswer, type EphemeralReadHandler, isEphemeralPayload } from "./ephemeral";
 import { type ReadActionHandler, type ReadOutcome, isReadActionPayload } from "./readAction";
 import { type StatementHandler, isStatementPayload } from "./statement";
+import { type SyncAnswer, type SyncActionHandler, isSyncPayload } from "./syncAction";
 
 export interface WorkerOptions {
   /** NP_PACKAGE_NAME (default `worker`) and NP_PACKAGE_VERSION (default `0.0.0`), as the bridge names itself. */
@@ -40,7 +40,7 @@ export interface WorkerOptions {
   commandTypes: string[];
   read: ReadActionHandler;
   statement: StatementHandler;
-  ephemeral: EphemeralReadHandler;
+  sync: SyncActionHandler;
   /**
    * Whether this worker runs the query explorer (it has a connection resolver). Such a worker runs
    * nothing else: every other command is answered `ignored` (QUERY_EXPLORER_ONLY), and bash never runs.
@@ -64,10 +64,10 @@ export const leaveAlone = async (payload: Record<string, unknown>): Promise<Read
 });
 
 /**
- * The ephemeral route's handler on a worker that does not run the query explorer: no request at all.
+ * The sync route's handler on a worker that does not run the query explorer: no request at all.
  * An execution is answered in its own call, so the answer is the refusal's code alone.
  */
-export const leaveEphemeralAlone = async (): Promise<EphemeralAnswer> => ({ ok: false, code: NOT_CONFIGURED });
+export const leaveSyncAlone = async (): Promise<SyncAnswer> => ({ error: { code: NOT_CONFIGURED } });
 
 /** The code the query explorer's pin answers every other command with. */
 export const QUERY_EXPLORER_ONLY = "SQL_BROWSER_ONLY";
@@ -90,11 +90,12 @@ export function leaveToServiceRoute(): Route {
 /** The document a transport delivered, for the bash route: the SDK hands routes only the payload it unwraps from it. */
 const delivered = new AsyncLocalStorage<Record<string, unknown>>();
 
-export function ephemeralReadRoute(handler: EphemeralReadHandler): Route {
+export function syncActionRoute(handler: SyncActionHandler): Route {
   return {
-    name: "ephemeral-read",
-    match: (payload) => isEphemeralPayload(payload),
-    // The answer itself, sealed: service-api hands it back to the requester in the same call and stores none of it.
+    name: "sync-action",
+    match: (payload) => isSyncPayload(payload),
+    // The answer itself. It travels as text on stdout, so a refusal's `error` is the answer's, never a
+    // failed command: the agent delivers both the same way, and service-api reads which one it is.
     handler: async (payload) => ({ stdout: JSON.stringify(await handler(payload)) }),
   };
 }
@@ -132,7 +133,7 @@ export function createWorker(options: WorkerOptions): Plugin {
   const plugin = definePlugin({
     package: options.package,
     agent,
-    routes: [ephemeralReadRoute(options.ephemeral), readActionRoute(options.read), statementRoute(options.statement), options.queryExplorer ? leaveToServiceRoute() : bridgeRoute(options.bridge)],
+    routes: [syncActionRoute(options.sync), readActionRoute(options.read), statementRoute(options.statement), options.queryExplorer ? leaveToServiceRoute() : bridgeRoute(options.bridge)],
     // The bridge's manifest fields, which the SDK's describe has no place for (no route declares a
     // channel, and its Capabilities always answer `action`): printed beside it, as the bridge does.
     tooling: { command_types: options.commandTypes, agent },

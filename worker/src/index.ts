@@ -1,7 +1,7 @@
 /**
  * The services/postgresql-k8s image's worker. The controlplane agent spawns the image and hands it
  * every command over gRPC (or execs it with one document); the query explorer's link actions
- * (`describe-database`, `run-query`, `run-statement`; the reads also as ephemeral actions) are run
+ * (`describe-database`, `run-query`, `run-statement`; the reads as synchronous actions) are run
  * here, and everything else runs the postgres-db bash entrypoint as worker-bridge does (see
  * plugin.ts). Nothing is exposed inbound.
  *
@@ -12,12 +12,12 @@
 import { main } from "@nullplatform/plugin";
 import { type Mirror, bridgeConfigOf } from "./bridge";
 import { ConnectionConfigError, configuredResolver } from "./connection";
-import { type EphemeralReadHandler, createEphemeralReadHandler } from "./ephemeral";
 import { createPlatform } from "./platform";
-import { createWorker, leaveAlone, leaveEphemeralAlone } from "./plugin";
+import { createWorker, leaveAlone, leaveSyncAlone } from "./plugin";
 import { DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_MAX_CONCURRENT, DEFAULT_ROW_MAX_BYTES, DEFAULT_STATEMENT_TIMEOUT_MS, createPostgres } from "./postgres";
 import { type ReadActionHandler, createReadActionHandler } from "./readAction";
 import { type StatementHandler, createStatementHandler } from "./statement";
+import { type SyncActionHandler, createSyncActionHandler } from "./syncAction";
 
 // bash runs with the environment the worker started with, as worker-bridge's does.
 const startEnv = { ...process.env };
@@ -48,7 +48,7 @@ try {
 
 let read: ReadActionHandler = leaveAlone;
 let statement: StatementHandler = leaveAlone;
-let ephemeral: EphemeralReadHandler = leaveEphemeralAlone;
+let sync: SyncActionHandler = leaveSyncAlone;
 if (resolver) {
   if (resolver.name === "dev") console.error("[sql-browser] WARNING: development connection resolver (SQL_BROWSER_DEV_DATABASE_URL): every link opens that one database. Never in a customer organization.");
   const database = createPostgres({
@@ -59,7 +59,7 @@ if (resolver) {
   });
   read = createReadActionHandler({ platform, database, resolveConnection: resolver.resolve });
   statement = createStatementHandler({ platform, database, resolveConnection: resolver.resolve });
-  ephemeral = createEphemeralReadHandler({ platform, database, resolveConnection: resolver.resolve });
+  sync = createSyncActionHandler({ platform, database, resolveConnection: resolver.resolve });
 }
 
 const worker = createWorker({
@@ -68,7 +68,7 @@ const worker = createWorker({
   commandTypes: list(env.NP_COMMAND_TYPES, "scope,service,action"),
   read,
   statement,
-  ephemeral,
+  sync,
   queryExplorer: resolver !== undefined,
   bridge: { ...bridgeConfigOf(startEnv), ...(serving ? {} : { mirror: stderrOnly }) },
 });

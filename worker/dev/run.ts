@@ -11,9 +11,9 @@
  * worker's PATCHes, merged as service-api merges them. It grants everything: it proves the worker's
  * path, not anyone's permissions.
  *
- * A read is ephemeral, so it runs as its execute call does: the action is `in_progress` with the
- * parameters given here and `results.reply_key_sha256` of a fresh reply key, and the worker gets a
- * `service:action:execute` delivery with that key. run-statement is durable: the action is `pending`
+ * A read is synchronous, so it runs as its execute call does: the action is `in_progress` with the
+ * parameters given here and a fresh reply key in `results.execution_input`, and the worker gets a
+ * `service:action:execute` delivery with identifiers only. run-statement is durable: the action is `pending`
  * and the worker gets its `service:action:create` notification.
  *
  * Printed: a read's sealed answer opened with the private key of the reply key, as the plugin opens
@@ -23,7 +23,6 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { parametersDigest, replyKeyDigest } from "../src/digest";
 import { type Sealed, createReplyKey, openSealed } from "../src/seal";
 import { actionsDir, DEV_DATABASE_URL as NAME, devDatabaseUrl, root } from "./database-url";
 
@@ -52,12 +51,12 @@ const parameters: Record<string, unknown> =
 const action: { id: string; link_id: string; status: string; specification_id: string; created_by: string; parameters: Record<string, unknown>; results: Record<string, unknown>; updated_at: string } = {
   id: ACTION,
   link_id: LINK,
-  // A read as its execute call leaves it: in_progress, with the reply key bound to it.
+  // A read as its execute call leaves it: in_progress, with the call's execution_input.
   status: read ? "in_progress" : "pending",
   specification_id: specification.id,
   created_by: USER,
   parameters,
-  results: read ? { reply_key_sha256: replyKeyDigest(client.replyKey) } : {},
+  results: read ? { execution_input: { reply_key: client.replyKey } } : {},
   updated_at: new Date().toISOString(),
 };
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -90,7 +89,7 @@ const platform = Bun.serve({
 
 const link = { id: LINK, specification: { id: LINK_SPECIFICATION, slug: "database-user" } };
 const document = read
-  ? { notification: { id: ACTION, action: "service:action:execute", type: "custom", entity_nrn: NRN, created_by: USER, requested_by: USER, parameters_digest: parametersDigest(parameters), reply_key: client.replyKey, specification: { id: specification.id, slug }, link, service: { id: "dev-service" } } }
+  ? { notification: { id: ACTION, action: "service:action:execute", type: "custom", entity_nrn: NRN, created_by: USER, requested_by: USER, specification: { id: specification.id, slug }, link, service: { id: "dev-service" } } }
   : { notification: { id: ACTION, action: "service:action:create", slug, status: "pending", type: "custom", parameters, specification: { id: specification.id, slug }, link, service: { id: "dev-service" }, user: { id: 1 }, entity_nrn: NRN } };
 const command = process.env.SQL_BROWSER_DEV_WORKER?.split(" ") ?? [process.execPath, join(root, "src/index.ts")];
 const worker = Bun.spawn(command, {
@@ -103,8 +102,8 @@ const worker = Bun.spawn(command, {
 const [output, exitCode] = await Promise.all([new Response(worker.stdout).text(), worker.exited]);
 await platform.stop(true);
 
-/** The read's answer: what the worker's route wrote on stdout (`{ ok, sealed?, code? }`), or the worker's own output when it has none. */
-function answerOf(text: string): { ok?: boolean; sealed?: Sealed } | unknown {
+/** The read's answer: what the worker's route wrote on stdout (`{ sealed }` or `{ error, sealed? }`), or the worker's own output when it has none. */
+function answerOf(text: string): unknown {
   try {
     const parsed = JSON.parse(text) as { data?: { stdout?: unknown } };
     return typeof parsed.data?.stdout === "string" ? JSON.parse(parsed.data.stdout) : parsed;

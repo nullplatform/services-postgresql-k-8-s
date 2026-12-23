@@ -11,7 +11,7 @@
  * specification and its parameters are read back from service-api. Then, per delivery:
  *
  *   1. verify: the action is `pending`, its specification is the link's own read action of that
- *      slug and not ephemeral (an ephemeral one runs only through ephemeral.ts), the link is active
+ *      slug and not sync (a sync one runs only through syncAction.ts), the link is active
  *      (or updating), the parameters are valid and the action names its creator. Anything else is
  *      left alone (`ignored`), except refusals any run would make the same way (BAD_REQUEST,
  *      LINK_ACCESS_DENIED for no creator), which fail the action with their code.
@@ -41,7 +41,7 @@ import type { DatabaseConnection, ResolveConnection } from "./connection";
 import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError, REPORT_RETRY_MS } from "./platform";
 import { codeOf, logText } from "./logText";
 import { type Database, type QueryResult, QueryError, type RequestOptions, redact } from "./postgres";
-import { CommandError, type QueryParameters, READ_ACTIONS, type ReadActionSlug, type ReadParameters, isEphemeral, parseReadParameters } from "./protocol";
+import { CommandError, type QueryParameters, READ_ACTIONS, type ReadActionSlug, type ReadParameters, isSyncSpecification, parseReadParameters } from "./protocol";
 import { SEALED_MAX_BYTES, type Sealed, type SealedPayload, checkReplyKey, seal } from "./seal";
 
 /** What the user who created the action must hold at the link's NRN, per read. */
@@ -93,8 +93,8 @@ async function verify(platform: Platform, linkId: string, actionId: string): Pro
   const specification = (await platform.listLinkActionSpecifications(link.specification_id)).find((spec) => spec.id === action.specification_id);
   const slug = specification?.slug;
   if (!isReadSlug(slug)) throw new CommandError(`action ${actionId} is not one of the link's read actions (${READ_ACTIONS.join(", ")})`, 403, "NOT_A_READ_ACTION");
-  // An ephemeral action runs only through its execute call (ephemeral.ts): this delivery leaves it alone.
-  if (isEphemeral(specification)) throw new CommandError(`action ${actionId} is ephemeral: it runs only through its execute call`, 409, "ACTION_IS_EPHEMERAL");
+  // A sync action runs only through its execute call (syncAction.ts): this delivery leaves it alone.
+  if (isSyncSpecification(specification)) throw new CommandError(`action ${actionId} is synchronous: it runs only through its execute call`, 409, "ACTION_IS_SYNC");
   if (link.status !== "active" && link.status !== "updating") throw new CommandError(`link ${linkId} is not active (status ${link.status ?? "unknown"})`, 409, "LINK_NOT_READY");
   // At most once: a run leaves its claim (or a refusal) in `results`, and service-api merges results
   // key by key, so no PATCH removes them. A `pending` action with results was set back to pending.

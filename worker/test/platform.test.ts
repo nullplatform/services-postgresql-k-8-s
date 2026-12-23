@@ -42,7 +42,7 @@ describe("platform", () => {
     const { seen, fetchImpl } = recordingFetch(() => new Response(JSON.stringify({ results: [{ id: "as-1", slug: "run-query", annotations }] }), { status: 200 }));
     const client = createPlatform({ apiUrl: "https://api.test", apiKey: "k", fetchImpl });
     expect(await client.listLinkActionSpecifications("ls-1")).toEqual([{ id: "as-1", slug: "run-query", annotations: {} }]);
-    annotations = { execution: "ephemeral" };
+    annotations = { execution: "sync", persist_result: false };
     // Cached: still what was read first.
     expect(await client.listLinkActionSpecifications("ls-1")).toEqual([{ id: "as-1", slug: "run-query", annotations: {} }]);
     expect(await client.listLinkActionSpecifications("ls-1", { fresh: true })).toEqual([{ id: "as-1", slug: "run-query", annotations }]);

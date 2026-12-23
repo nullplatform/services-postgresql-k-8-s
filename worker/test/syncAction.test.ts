@@ -1,27 +1,25 @@
 import { describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
 import type { DatabaseConnection } from "../src/connection";
-import { parametersDigest, replyKeyDigest } from "../src/digest";
-import { ANSWER_MARGIN_MS, CLOCK_SKEW_MS, EXECUTE_ACTION, type EphemeralAnswer, WIRE_CODE, createEphemeralReadHandler, isEphemeralPayload } from "../src/ephemeral";
 import { type Link, type LinkAction, type Platform, PlatformError, type Specification } from "../src/platform";
 import { type Database, type DatabaseDescription, QueryError, type QueryResult, type TransactionMode, createPostgres } from "../src/postgres";
-import { EPHEMERAL_TIMEOUT_DEFAULT_MS } from "../src/protocol";
+import { SYNC_TIMEOUT_DEFAULT_MS } from "../src/protocol";
 import { createReadActionHandler } from "../src/readAction";
 import { type SealedPayload, createReplyKey, openSealed } from "../src/seal";
 import { createStatementHandler } from "../src/statement";
+import { ANSWER_MARGIN_MS, CLOCK_SKEW_MS, EXECUTE_ACTION, type SyncAnswer, WIRE_CODE, createSyncActionHandler, isSyncPayload } from "../src/syncAction";
 import { standIn } from "./standIn";
 
-// The reads as ephemeral link actions (ephemeral.ts): service-api moves the action to in_progress, binds
-// the execute call's reply key to it (results.reply_key_sha256), and delivers its identifiers and that
-// key synchronously; the worker reads the action back, verifies it, runs it and answers on stdout,
-// sealed to the delivered key once the action binds it, without ever writing to the action.
+// The reads as synchronous link actions (syncAction.ts): service-api moves the action to in_progress,
+// stores the execute call's input on it (results.execution_input), and delivers its identifiers
+// synchronously; the worker reads the action back, verifies it, runs it and answers on stdout, sealed
+// to the action's reply key, without ever writing to the action.
 
 const NRN = "organization=1:account=2:namespace=3:application=4";
 const LINK: Link = { id: "lnk-1", status: "active", specification_id: "ls-1", entity_nrn: NRN };
-const EPHEMERAL = { execution: "ephemeral", timeout_ms: 20000 };
+const SYNC = { execution: "sync", persist_result: false, timeout_ms: 20000 };
 const SPECS: Specification[] = [
-  { id: "as-describe", slug: "describe-database", annotations: EPHEMERAL },
-  { id: "as-query", slug: "run-query", annotations: EPHEMERAL },
+  { id: "as-describe", slug: "describe-database", annotations: SYNC },
+  { id: "as-query", slug: "run-query", annotations: SYNC },
   { id: "as-run", slug: "run-statement", annotations: {} },
 ];
 // Distinctive values: none of them may appear in clear (the answer's code, the log).
@@ -40,7 +38,7 @@ type Slug = "run-query" | "describe-database" | "run-statement";
 
 interface Options {
   link?: Link;
-  /** Fields of the stored action that differ from an in_progress run-query of `user-7`, moved a second ago, bound to the delivered key. */
+  /** Fields of the stored action that differ from an in_progress run-query of `user-7`, moved a second ago, holding the execute call's reply key. */
   action?: Partial<LinkAction>;
   /** Fields of the delivery that differ from the identifiers service-api sends for that action. */
   notification?: Record<string, unknown>;
@@ -64,11 +62,11 @@ interface Options {
 
 function setup(slug: Slug = "run-query", options: Options = {}) {
   const client = createReplyKey();
-  // An ephemeral read's parameters hold no reply key: it comes with the execute call.
+  // A sync read's parameters hold no reply key: it comes with the execute call.
   const parameters: Record<string, unknown> = slug === "describe-database" ? {} : slug === "run-query" ? { sql: SQL, limit: 50 } : { sql: SQL, kind: "write" };
   const specificationId = SPECS.find((spec) => spec.slug === slug)!.id;
-  // What the execute call stored when it moved the action to in_progress: the digest of the key it received.
-  const results = { reply_key_sha256: replyKeyDigest(client.replyKey) };
+  // What the execute call stored when it moved the action to in_progress: its input, as received.
+  const results = { execution_input: { reply_key: client.replyKey } };
   const stored: LinkAction = { id: "act-1", link_id: "lnk-1", status: "in_progress", specification_id: specificationId, created_by: "user-7", parameters, results, updated_at: ago(1000), ...options.action };
   const seen: string[] = [];
   const asked: Array<{ user: string; permission: string; nrn: string }> = [];
@@ -114,10 +112,10 @@ function setup(slug: Slug = "run-query", options: Options = {}) {
   };
   const logged: string[] = [];
   const deps = { platform, database, resolveConnection, log: (text: string) => void logged.push(text), ...(options.sealMaxBytes ? { sealMaxBytes: options.sealMaxBytes } : {}) };
-  const handler = createEphemeralReadHandler({ ...deps, now: options.now ?? (() => NOW) });
+  const handler = createSyncActionHandler({ ...deps, now: options.now ?? (() => NOW) });
   const durable = createReadActionHandler(deps);
   const statement = createStatementHandler({ ...deps, claimSettleMs: 0, reportRetryMs: [0, 0, 0] });
-  // What service-api sends: identifiers and the execute call's reply key, never the parameters.
+  // What service-api sends: identifiers, never the parameters nor the execution input.
   const payload: Record<string, unknown> = {
     action: EXECUTE_ACTION,
     id: "act-1",
@@ -125,29 +123,26 @@ function setup(slug: Slug = "run-query", options: Options = {}) {
     entity_nrn: NRN,
     created_by: "user-7",
     requested_by: "user-7",
-    parameters_digest: parametersDigest(stored.parameters),
-    reply_key: client.replyKey,
     specification: { id: specificationId, slug },
     link: { id: "lnk-1", entity_nrn: NRN, specification: { id: "ls-1", slug: "database-user" } },
     service: { id: "svc-1", specification: { id: "spec-pg", slug: "postgres-db" } },
     ...options.notification,
   };
-  const open = (answer: EphemeralAnswer, privateKey = client.privateKey, actionId = "act-1"): SealedPayload => openSealed(answer.sealed!, privateKey, actionId);
+  const open = (answer: SyncAnswer, privateKey = client.privateKey, actionId = "act-1"): SealedPayload => openSealed(answer.sealed!, privateKey, actionId);
   return { handler, durable, statement, payload, stored, seen, asked, patches, ran, timeLeft, logged, open, client };
 }
 
-
 /** One setup's own delivery, answered. */
-async function answered(slug: Slug = "run-query", options: Options = {}): Promise<EphemeralAnswer> {
+async function answered(slug: Slug = "run-query", options: Options = {}): Promise<SyncAnswer> {
   const env = setup(slug, options);
   return env.handler(env.payload);
 }
 
 describe("an execution the worker answers", () => {
-  test("run-query: the stored statement and limit, READ ONLY, sealed to the delivered reply key; the action is never written", async () => {
+  test("run-query: the stored statement and limit, READ ONLY, sealed to the action's reply key; the action is never written", async () => {
     const env = setup();
     const answer = await env.handler(env.payload);
-    expect(Object.keys(answer).sort()).toEqual(["ok", "sealed"]);
+    expect(Object.keys(answer)).toEqual(["sealed"]);
     expect(env.open(answer)).toEqual({ ok: true, data: ANSWER });
     expect(env.ran).toEqual([{ sql: SQL, limit: 50, mode: "read" }]);
     expect(env.asked).toEqual([{ user: "user-7", permission: "service:link:read", nrn: NRN }]);
@@ -170,116 +165,75 @@ describe("an execution the worker answers", () => {
   });
 
   test("a link that is updating is still answered", async () => {
-    expect((await answered("run-query", { link: { ...LINK, status: "updating" } })).ok).toBe(true);
+    expect((await answered("run-query", { link: { ...LINK, status: "updating" } })).error).toBeUndefined();
   });
-
 });
 
 describe("an action is executed once", () => {
   test("the same delivery twice at once in this process: the second is ALREADY_TAKEN, the code alone", async () => {
     const env = setup();
     const [first, second] = await Promise.all([env.handler(env.payload), env.handler(env.payload)]);
-    expect([first.ok, second]).toEqual([true, { ok: false, code: "ALREADY_TAKEN" }]);
+    expect([first.error, second]).toEqual([undefined, { error: { code: "ALREADY_TAKEN" } }]);
     expect(env.ran).toHaveLength(1);
     expect(env.seen).toEqual(["action", "link", "specifications"]);
   });
 
-  test("a second execute after the first ended: the action is no longer in_progress, whatever key it brings", async () => {
-    for (const status of ["success", "failed"]) {
-      const env = setup("run-query", { action: { status } });
-      for (const replyKey of [env.client.replyKey, createReplyKey().replyKey]) {
-        expect(await env.handler({ ...env.payload, reply_key: replyKey })).toEqual({ ok: false, code: "ACTION_NOT_IN_PROGRESS" });
-      }
+  test("a delivery repeated after the first ended: the action is no longer in_progress", async () => {
+    for (const [status, results] of [["success", {}], ["failed", { error: { code: "timeout" } }]] as Array<[string, LinkAction["results"]]>) {
+      const env = setup("run-query", { action: { status, results } });
+      expect(await env.handler(env.payload)).toEqual({ error: { code: "ACTION_NOT_IN_PROGRESS" } });
       expect(env.ran).toEqual([]);
       expect(env.asked).toEqual([]);
     }
   });
-
-  test("a second execute while the first runs, with its own key: the action binds the first one's, so it is refused", async () => {
-    const env = setup();
-    const second = createReplyKey();
-    expect(await env.handler({ ...env.payload, reply_key: second.replyKey })).toEqual({ ok: false, code: "REPLY_KEY_MISMATCH" });
-    expect(env.ran).toEqual([]);
-  });
 });
 
-describe("the answer is sealed to the delivered reply key, once the action binds it", () => {
-  test("the answer opens with the private half of the delivered key, and with no other", async () => {
+describe("the answer is sealed to the reply key of the action's execution_input", () => {
+  test("it opens with the private half of that key, and with no other", async () => {
     const env = setup();
     const answer = await env.handler(env.payload);
     expect(env.open(answer, env.client.privateKey)).toEqual({ ok: true, data: ANSWER });
     expect(() => env.open(answer, createReplyKey().privateKey)).toThrow();
   });
 
-  test("a delivered key the action does not bind: REPLY_KEY_MISMATCH, the code alone, before the link, /authz or the database", async () => {
-    const env = setup();
-    const answer = await env.handler({ ...env.payload, reply_key: createReplyKey().replyKey });
-    expect(answer).toEqual({ ok: false, code: "REPLY_KEY_MISMATCH" });
-    expect(env.seen).toEqual(["action"]);
-    expect(env.asked).toEqual([]);
-    expect(env.ran).toEqual([]);
-    expect(env.patches).toEqual([]);
-  });
-
-  test("an action whose results hold no reply key digest, or a malformed one, binds no key: refused the same way", async () => {
-    const variants: Array<(digest: string) => LinkAction["results"]> = [
-      () => ({}),
-      () => null,
-      () => undefined,
-      () => ({ reply_key_sha256: null }),
-      () => ({ reply_key_sha256: 7 }),
-      () => ({ reply_key_sha256: "" }),
-      (digest) => ({ reply_key_sha256: digest.toUpperCase() }),
-      (digest) => ({ reply_key_sha256: `${digest}0` }),
-      (digest) => ({ reply_key_sha256: digest.slice(1) }),
-      (digest) => ({ reply_key_sha256: [digest] }),
-      (digest) => ({ sealed: digest }),
+  test("an action that holds no usable key is BAD_REQUEST, the code alone, before /authz or the database", async () => {
+    const { replyKey } = createReplyKey();
+    const variants: Array<LinkAction["results"]> = [
+      {},
+      null,
+      undefined,
+      { reply_key: replyKey },
+      { execution_input: null },
+      { execution_input: replyKey },
+      { execution_input: [replyKey] },
+      { execution_input: {} },
+      ...[null, 7, "", "short", [replyKey], `${"A".repeat(43)}=`, `${"A".repeat(42)}+`, replyKey.slice(1)].map((reply_key) => ({ execution_input: { reply_key } })),
+      // A low-order point: well formed, but nothing can be sealed to it.
+      { execution_input: { reply_key: "A".repeat(43) } },
     ];
-    for (const variant of variants) {
-      const env = setup();
-      env.stored.results = variant(replyKeyDigest(env.client.replyKey));
-      expect([JSON.stringify(env.stored.results), await env.handler(env.payload)]).toEqual([JSON.stringify(env.stored.results), { ok: false, code: "REPLY_KEY_MISMATCH" }]);
-      expect(env.seen).toEqual(["action"]);
-      expect(env.ran).toEqual([]);
+    for (const results of variants) {
+      const env = setup("run-query", { action: { results } });
+      expect([JSON.stringify(results), await env.handler(env.payload)]).toEqual([JSON.stringify(results), { error: { code: "BAD_REQUEST" } }]);
       expect(env.asked).toEqual([]);
+      expect(env.ran).toEqual([]);
+      expect(env.patches).toEqual([]);
     }
   });
 
-  test("the digest is over the key's 43 characters as delivered, not the 32 bytes they encode", async () => {
-    const env = setup();
-    env.stored.results = { reply_key_sha256: createHash("sha256").update(Buffer.from(env.client.replyKey, "base64url")).digest("hex") };
-    expect(await env.handler(env.payload)).toEqual({ ok: false, code: "REPLY_KEY_MISMATCH" });
-    expect(env.ran).toEqual([]);
-  });
-
-  test("keys anywhere else in the delivery are not read", async () => {
+  test("keys in the delivery are not read", async () => {
     const env = setup();
     const other = createReplyKey();
-    const answer = await env.handler({ ...env.payload, parameters: { ...env.stored.parameters, reply_key: other.replyKey }, execution: { reply_key: other.replyKey }, results: { reply_key_sha256: replyKeyDigest(other.replyKey) } });
+    const input = { reply_key: other.replyKey };
+    const answer = await env.handler({ ...env.payload, ...input, parameters: { ...env.stored.parameters, ...input }, execution_input: input, results: { execution_input: input } });
     expect(env.open(answer)).toEqual({ ok: true, data: ANSWER });
     expect(() => env.open(answer, other.privateKey)).toThrow();
   });
 
-  test("a failure's details are sealed to the delivered key too", async () => {
+  test("a failure's details are sealed to it too", async () => {
     const env = setup("run-query", { granted: false });
     const answer = await env.handler(env.payload);
     expect(env.open(answer)).toMatchObject({ ok: false, error: { code: "LINK_ACCESS_DENIED" } });
     expect(() => env.open(answer, createReplyKey().privateKey)).toThrow();
-  });
-
-  test("a bound key no answer can be sealed to (a low-order point) is BAD_REQUEST, the code alone, before anything runs", async () => {
-    const zero = "A".repeat(43);
-    const env = setup("run-query", { action: { results: { reply_key_sha256: replyKeyDigest(zero) } } });
-    expect(await env.handler({ ...env.payload, reply_key: zero })).toEqual({ ok: false, code: "BAD_REQUEST" });
-    expect(env.asked).toEqual([]);
-    expect(env.ran).toEqual([]);
-  });
-
-  test("a digest over the parameters plus a key is not the stored action's: refused before anything runs", async () => {
-    const env = setup();
-    const answer = await env.handler({ ...env.payload, parameters_digest: parametersDigest({ ...env.stored.parameters, reply_key: env.client.replyKey }) });
-    expect(answer).toEqual({ ok: false, code: "PARAMETERS_MISMATCH" });
-    expect(env.ran).toEqual([]);
   });
 
   test("the seal is bound to the action id", async () => {
@@ -292,7 +246,7 @@ describe("the answer is sealed to the delivered reply key, once the action binds
 describe("a specification that changed after its list was cached", () => {
   const durableQuery = SPECS.map((spec) => (spec.slug === "run-query" ? { ...spec, annotations: {} } : spec));
 
-  test("made ephemeral since: the list is read again and the read is answered", async () => {
+  test("made sync since: the list is read again and the read is answered", async () => {
     const env = setup("run-query", { specs: durableQuery, freshSpecs: SPECS });
     const answer = await env.handler(env.payload);
     expect(env.open(answer)).toEqual({ ok: true, data: ANSWER });
@@ -306,10 +260,10 @@ describe("a specification that changed after its list was cached", () => {
     expect(env.seen).toEqual(["action", "link", "specifications", "specifications (fresh)"]);
   });
 
-  test("what the list answers when read again is what counts: a specification no longer ephemeral there is refused", async () => {
+  test("what the list answers when read again is what counts: a specification not sync there is refused", async () => {
     const env = setup("run-query", { specs: durableQuery, freshSpecs: durableQuery });
     const answer = await env.handler(env.payload);
-    expect([answer.ok, answer.code, answer.sealed, env.ran]).toEqual([false, "ACTION_NOT_EPHEMERAL", undefined, []]);
+    expect([answer, env.ran]).toEqual([{ error: { code: "ACTION_NOT_SYNC" } }, []]);
   });
 });
 
@@ -317,8 +271,8 @@ describe("refusals while verifying: the code alone; nothing runs and nothing is 
   const refused = async (slug: Slug, options: Options) => {
     const env = setup(slug, options);
     const answer = await env.handler(env.payload);
-    expect(answer.ok).toBe(false);
-    expect(answer.sealed).toBeUndefined();
+    // The code alone: nothing sealed, and no message beside it.
+    expect(answer).toEqual({ error: { code: expect.stringMatching(WIRE_CODE) } });
     expect(env.ran).toEqual([]);
     expect(env.patches).toEqual([]);
     expect(env.asked).toEqual([]);
@@ -328,31 +282,18 @@ describe("refusals while verifying: the code alone; nothing runs and nothing is 
   test("an action that is not in_progress", async () => {
     for (const status of ["pending", "pending_create", "success", "failed", "cancelled", undefined]) {
       const { env, answer } = await refused("run-query", { action: { status } });
-      expect([status, answer.code]).toEqual([status, "ACTION_NOT_IN_PROGRESS"]);
+      expect([status, answer.error?.code]).toEqual([status, "ACTION_NOT_IN_PROGRESS"]);
       expect(env.seen).toEqual(["action"]);
     }
   });
 
   test("an action not created by the user who asked to execute it", async () => {
     for (const options of [{ notification: { requested_by: "user-8" } }, { action: { created_by: "user-8" } }, { action: { created_by: null } }, { action: { created_by: "" } }] as Options[]) {
-      expect((await refused("run-query", options)).answer.code).toBe("NOT_ACTION_CREATOR");
+      expect((await refused("run-query", options)).answer.error?.code).toBe("NOT_ACTION_CREATOR");
     }
   });
 
-  test("parameters other than the ones the execution was asked with", async () => {
-    const parameters = (changes: Record<string, unknown>) => ({ sql: SQL, limit: 50, ...changes });
-    for (const [name, digest] of [
-      ["another statement", parametersDigest(parameters({ sql: "select 2" }))],
-      ["another limit", parametersDigest(parameters({ limit: 1000 }))],
-      ["no parameters", parametersDigest({})],
-    ] as Array<[string, string]>) {
-      const { env, answer } = await refused("run-query", { notification: { parameters_digest: digest } });
-      expect([name, answer.code]).toEqual([name, "PARAMETERS_MISMATCH"]);
-      expect(env.seen).toEqual(["action"]);
-    }
-  });
-
-  test("the action must be this link's, one of the link specification's reads, the one the delivery names, and ephemeral", async () => {
+  test("the action must be this link's, one of the link specification's reads, the one the delivery names, and sync with its result not persisted", async () => {
     const durableQuery = SPECS.map((spec) => (spec.slug === "run-query" ? { ...spec, annotations: {} } : spec));
     const cases: Array<[string, Slug, Options]> = [
       ["NOT_A_READ_ACTION", "run-query", { action: { link_id: "lnk-2" } }],
@@ -360,43 +301,45 @@ describe("refusals while verifying: the code alone; nothing runs and nothing is 
       ["NOT_A_READ_ACTION", "run-query", { action: { specification_id: "as-elsewhere" } }],
       ["NOT_A_READ_ACTION", "describe-database", { notification: { specification: { id: "as-query", slug: "run-query" } } }],
       ["NOT_A_READ_ACTION", "run-statement", {}],
-      ["ACTION_NOT_EPHEMERAL", "run-query", { specs: durableQuery }],
-      ["ACTION_NOT_EPHEMERAL", "run-query", { specs: SPECS.map((spec) => ({ ...spec, annotations: null })) }],
+      ["ACTION_NOT_SYNC", "run-query", { specs: durableQuery }],
+      ["ACTION_NOT_SYNC", "run-query", { specs: SPECS.map((spec) => ({ ...spec, annotations: null })) }],
+      // Its result would be stored: not one of these reads.
+      ...[{ execution: "sync" }, { ...SYNC, persist_result: true }, { ...SYNC, execution: "async" }].map((annotations): [string, Slug, Options] => ["ACTION_NOT_SYNC", "run-query", { specs: SPECS.map((spec) => ({ ...spec, annotations })) }]),
     ];
-    for (const [code, slug, options] of cases) expect([code, slug, (await refused(slug, options)).answer.code]).toEqual([code, slug, code]);
+    for (const [code, slug, options] of cases) expect([code, slug, (await refused(slug, options)).answer.error?.code]).toEqual([code, slug, code]);
   });
 
-  test("a specification the cached list does not hold as ephemeral is read again, once, before it is refused", async () => {
+  test("a specification the cached list does not hold as a sync read is read again, once, before it is refused", async () => {
     const durableQuery = SPECS.map((spec) => (spec.slug === "run-query" ? { ...spec, annotations: {} } : spec));
     const withoutQuery = SPECS.filter((spec) => spec.slug !== "run-query");
-    // Still not ephemeral, or still not there, when read again: refused as before, after one more read.
-    for (const [code, specs] of [["ACTION_NOT_EPHEMERAL", durableQuery], ["NOT_A_READ_ACTION", withoutQuery]] as Array<[string, Specification[]]>) {
+    // Still not sync, or still not there, when read again: refused as before, after one more read.
+    for (const [code, specs] of [["ACTION_NOT_SYNC", durableQuery], ["NOT_A_READ_ACTION", withoutQuery]] as Array<[string, Specification[]]>) {
       const { env, answer } = await refused("run-query", { specs });
-      expect([code, answer.code]).toEqual([code, code]);
+      expect([code, answer.error?.code]).toEqual([code, code]);
       expect(env.seen).toEqual(["action", "link", "specifications", "specifications (fresh)"]);
     }
   });
 
   test("an action that moved to in_progress longer ago than the specification's timeout, plus the skew margin, is never answered", async () => {
-    const limit = EPHEMERAL.timeout_ms + CLOCK_SKEW_MS;
+    const limit = SYNC.timeout_ms + CLOCK_SKEW_MS;
     // Up to the limit the action is verified; whether its read still runs is the time left for it (below).
     const atLimit = setup("run-query", { action: { updated_at: ago(limit) } });
     const lastVerified = await atLimit.handler(atLimit.payload);
-    expect([lastVerified.code, atLimit.asked.length, atLimit.ran]).toEqual(["EXECUTION_EXPIRED", 1, []]);
-    expect((await answered("run-query", { action: { updated_at: ago(-CLOCK_SKEW_MS) } })).ok).toBe(true);
+    expect([lastVerified.error?.code, atLimit.asked.length, atLimit.ran]).toEqual(["EXECUTION_EXPIRED", 1, []]);
+    expect((await answered("run-query", { action: { updated_at: ago(-CLOCK_SKEW_MS) } })).error).toBeUndefined();
     for (const updated_at of [ago(limit + 1), ago(-CLOCK_SKEW_MS - 1), ago(3_600_000), undefined, "yesterday"]) {
-      expect([updated_at, (await refused("run-query", { action: { updated_at } })).answer.code]).toEqual([updated_at, "EXECUTION_EXPIRED"]);
+      expect([updated_at, (await refused("run-query", { action: { updated_at } })).answer.error?.code]).toEqual([updated_at, "EXECUTION_EXPIRED"]);
     }
     // A shorter timeout on the specification is a shorter window; none named is service-api's default.
-    const withTimeout = (timeout_ms?: number) => SPECS.map((spec) => ({ ...spec, annotations: { execution: "ephemeral", ...(timeout_ms === undefined ? {} : { timeout_ms }) } }));
-    expect((await refused("run-query", { specs: withTimeout(5000), action: { updated_at: ago(5000 + CLOCK_SKEW_MS + 1) } })).answer.code).toBe("EXECUTION_EXPIRED");
-    expect((await answered("run-query", { specs: withTimeout(), action: { updated_at: ago(EPHEMERAL_TIMEOUT_DEFAULT_MS - ANSWER_MARGIN_MS - 1) } })).ok).toBe(true);
-    expect((await refused("run-query", { specs: withTimeout(), action: { updated_at: ago(EPHEMERAL_TIMEOUT_DEFAULT_MS + CLOCK_SKEW_MS + 1) } })).answer.code).toBe("EXECUTION_EXPIRED");
+    const withTimeout = (timeout_ms?: number) => SPECS.map((spec) => ({ ...spec, annotations: { execution: "sync", persist_result: false, ...(timeout_ms === undefined ? {} : { timeout_ms }) } }));
+    expect((await refused("run-query", { specs: withTimeout(5000), action: { updated_at: ago(5000 + CLOCK_SKEW_MS + 1) } })).answer.error?.code).toBe("EXECUTION_EXPIRED");
+    expect((await answered("run-query", { specs: withTimeout(), action: { updated_at: ago(SYNC_TIMEOUT_DEFAULT_MS - ANSWER_MARGIN_MS - 1) } })).error).toBeUndefined();
+    expect((await refused("run-query", { specs: withTimeout(), action: { updated_at: ago(SYNC_TIMEOUT_DEFAULT_MS + CLOCK_SKEW_MS + 1) } })).answer.error?.code).toBe("EXECUTION_EXPIRED");
   });
 
   test("a link that is not open, or names no specification", async () => {
     for (const link of [{ ...LINK, status: "deleting" }, { ...LINK, status: undefined }, { ...LINK, specification_id: undefined }]) {
-      expect((await refused("run-query", { link })).answer.code).toBe("LINK_NOT_READY");
+      expect((await refused("run-query", { link })).answer.error?.code).toBe("LINK_NOT_READY");
     }
   });
 
@@ -409,11 +352,11 @@ describe("refusals while verifying: the code alone; nothing runs and nothing is 
       ["describe-database", { reply_key: createReplyKey().replyKey }],
     ] as Array<[Slug, Record<string, unknown>]>) {
       const { answer } = await refused(slug, { action: { parameters } });
-      expect([slug, JSON.stringify(parameters).slice(0, 40), answer]).toEqual([slug, JSON.stringify(parameters).slice(0, 40), { ok: false, code: "BAD_REQUEST" }]);
+      expect([slug, JSON.stringify(parameters).slice(0, 40), answer]).toEqual([slug, JSON.stringify(parameters).slice(0, 40), { error: { code: "BAD_REQUEST" } }]);
     }
   });
 
-  test("a delivery with a malformed id, link, slug, requester, digest or reply key is refused without a call", async () => {
+  test("a delivery with a malformed id, link, slug or requester is refused without a call", async () => {
     for (const broken of [
       { id: "../x" },
       { id: 7 },
@@ -423,25 +366,15 @@ describe("refusals while verifying: the code alone; nothing runs and nothing is 
       { requested_by: undefined },
       { requested_by: "" },
       { requested_by: 7 },
-      { parameters_digest: undefined },
-      { parameters_digest: "ABC" },
-      { parameters_digest: "F".repeat(64) },
-      { reply_key: undefined },
-      { reply_key: null },
-      { reply_key: "" },
-      { reply_key: 7 },
-      { reply_key: "short" },
-      { reply_key: `${"A".repeat(43)}=` },
-      { reply_key: `${"A".repeat(42)}+` },
     ]) {
       const env = setup();
-      expect(await env.handler({ ...env.payload, ...broken })).toEqual({ ok: false, code: "BAD_REQUEST" });
+      expect(await env.handler({ ...env.payload, ...broken })).toEqual({ error: { code: "BAD_REQUEST" } });
       expect(env.seen).toEqual([]);
     }
   });
 
   test("a service-api read that fails answers PLATFORM", async () => {
-    for (const failing of ["action", "link", "specifications"]) expect([failing, (await refused("run-query", { failing })).answer.code]).toEqual([failing, "PLATFORM"]);
+    for (const failing of ["action", "link", "specifications"]) expect([failing, (await refused("run-query", { failing })).answer.error?.code]).toEqual([failing, "PLATFORM"]);
   });
 });
 
@@ -449,7 +382,7 @@ describe("after verifying: the code in clear, the details sealed", () => {
   test("the creator must hold service:link:read on the link", async () => {
     const env = setup("run-query", { granted: false });
     const answer = await env.handler(env.payload);
-    expect(answer.code).toBe("LINK_ACCESS_DENIED");
+    expect(answer.error?.code).toBe("LINK_ACCESS_DENIED");
     expect(env.open(answer)).toMatchObject({ ok: false, error: { code: "LINK_ACCESS_DENIED", message: expect.stringContaining("service:link:read") } });
     expect(env.ran).toEqual([]);
   });
@@ -457,14 +390,14 @@ describe("after verifying: the code in clear, the details sealed", () => {
   test("a write is refused with the code the plugin offers run-statement for", async () => {
     const env = setup("run-query", { action: { parameters: { sql: "insert into customers (id) values (1)", limit: 50 } } });
     const answer = await env.handler(env.payload);
-    expect(answer.code).toBe("WRITE_STATEMENT");
+    expect(answer.error?.code).toBe("WRITE_STATEMENT");
     expect(env.ran).toEqual([]);
   });
 
   test("the database's words and SQLSTATE only sealed; the code in clear", async () => {
     const env = setup("run-query", { fail: new QueryError(`${DB_WORDS} (password ${PASSWORD})`, 400, "QUERY_FAILED", 27, "42P01") });
     const answer = await env.handler(env.payload);
-    expect(answer.code).toBe("QUERY_FAILED");
+    expect(answer.error?.code).toBe("QUERY_FAILED");
     const opened = env.open(answer);
     expect(opened).toMatchObject({ ok: false, error: { code: "QUERY_FAILED", position: 27, sqlstate: "42P01", message: expect.stringContaining(DB_WORDS) } });
     expect(JSON.stringify(opened)).not.toContain(PASSWORD);
@@ -472,7 +405,7 @@ describe("after verifying: the code in clear, the details sealed", () => {
   });
 
   test("an answer too large even for its columns: RESULT_TOO_LARGE; one too large in rows is cut", async () => {
-    expect((await answered("run-query", { sealMaxBytes: 32 })).code).toBe("RESULT_TOO_LARGE");
+    expect((await answered("run-query", { sealMaxBytes: 32 })).error?.code).toBe("RESULT_TOO_LARGE");
     const env = setup("run-query", { sealMaxBytes: Buffer.byteLength(JSON.stringify({ ok: true, data: ANSWER })) - 1 });
     const opened = env.open(await env.handler(env.payload)) as { ok: true; data: QueryResult };
     expect(opened.data).toMatchObject({ truncated: true });
@@ -481,24 +414,24 @@ describe("after verifying: the code in clear, the details sealed", () => {
 
   test("an unexpected error is WORKER", async () => {
     const env = setup("run-query", { fail: new Error("boom") });
-    expect((await env.handler(env.payload)).code).toBe("WORKER");
+    expect((await env.handler(env.payload)).error?.code).toBe("WORKER");
   });
 });
 
 describe("the execution's time: service-api waits timeout_ms for the answer, and nothing runs once it stopped waiting", () => {
-  const withTimeout = (timeout_ms: number) => SPECS.map((spec) => ({ ...spec, annotations: { execution: "ephemeral", timeout_ms } }));
+  const withTimeout = (timeout_ms: number) => SPECS.map((spec) => ({ ...spec, annotations: { execution: "sync", persist_result: false, timeout_ms } }));
 
   test("the database step gets what is left of timeout_ms, less 2 s for the answer to travel back, counted from the earlier of when the action moved and when the delivery arrived", async () => {
     const moved = setup("run-query", { action: { updated_at: ago(1000) } });
-    expect((await moved.handler(moved.payload)).ok).toBe(true);
+    expect((await moved.handler(moved.payload)).error).toBeUndefined();
     expect(ANSWER_MARGIN_MS).toBe(2000);
     expect(moved.timeLeft).toEqual([20000 - 1000 - 2000]);
     // service-api's clock ahead of the worker's: counted from the delivery's arrival, never from later.
     const ahead = setup("run-query", { action: { updated_at: ago(-3000) } });
-    expect((await ahead.handler(ahead.payload)).ok).toBe(true);
+    expect((await ahead.handler(ahead.payload)).error).toBeUndefined();
     expect(ahead.timeLeft).toEqual([20000 - 2000]);
     const describing = setup("describe-database", { specs: withTimeout(5000), action: { updated_at: ago(500) } });
-    expect((await describing.handler(describing.payload)).ok).toBe(true);
+    expect((await describing.handler(describing.payload)).error).toBeUndefined();
     expect(describing.timeLeft).toEqual([5000 - 500 - 2000]);
   });
 
@@ -507,10 +440,10 @@ describe("the execution's time: service-api waits timeout_ms for the answer, and
     // Moved a second ago, 20 s of timeout: 17 s left for the database step when the delivery arrives.
     const late = setup("run-query", { now: () => clock, resolving: () => void (clock += 17_000) });
     const answer = await late.handler(late.payload);
-    expect([answer.ok, answer.code, late.ran]).toEqual([false, "EXECUTION_EXPIRED", []]);
+    expect([answer.error?.code, late.ran]).toEqual(["EXECUTION_EXPIRED", []]);
     clock = NOW;
     const inTime = setup("run-query", { now: () => clock, resolving: () => void (clock += 16_999) });
-    expect((await inTime.handler(inTime.payload)).ok).toBe(true);
+    expect((await inTime.handler(inTime.payload)).error).toBeUndefined();
     expect(inTime.timeLeft).toEqual([1]);
   });
 
@@ -527,7 +460,7 @@ describe("the execution's time: service-api waits timeout_ms for the answer, and
       const started = Date.now();
       const answer = await env.handler(env.payload);
       // service-api waits 3 s; the answer leaves with time to travel back.
-      expect({ code: answer.code, inTime: Date.now() - started < 2000, reached: target.reached() }).toEqual({ code: "WORKER_BUSY", inTime: true, reached: 0 });
+      expect({ code: answer.error?.code, inTime: Date.now() - started < 2000, reached: target.reached() }).toEqual({ code: "WORKER_BUSY", inTime: true, reached: 0 });
     } finally {
       clearTimeout(late);
       holder.release();
@@ -545,7 +478,7 @@ describe("the execution's time: service-api waits timeout_ms for the answer, and
       const env = setup("run-query", { specs: withTimeout(3000), action: { updated_at: new Date().toISOString() }, database, connection: { ...CONNECTION, ...target.address }, now: Date.now });
       const started = Date.now();
       const answer = await env.handler(env.payload);
-      expect({ code: answer.code, inTime: Date.now() - started < 2000, reached: target.reached() }).toEqual({ code: "QUERY_TIMEOUT", inTime: true, reached: 1 });
+      expect({ code: answer.error?.code, inTime: Date.now() - started < 2000, reached: target.reached() }).toEqual({ code: "QUERY_TIMEOUT", inTime: true, reached: 1 });
     } finally {
       await target.close();
     }
@@ -553,53 +486,43 @@ describe("the execution's time: service-api waits timeout_ms for the answer, and
 });
 
 describe("what leaves the worker", () => {
-  test("the log and the clear code never hold the statement, the rows, the database's words, the reply key, the digests or the password", async () => {
+  test("the log and the clear code never hold the statement, the rows, the database's words, the reply key or the password", async () => {
     const clear: string[] = [];
-    const other = createReplyKey().replyKey;
-    for (const options of [{}, { fail: new QueryError(`${DB_WORDS} ${PASSWORD}`, 400, "QUERY_FAILED") }, { granted: false }, { notification: { parameters_digest: parametersDigest({ sql: "select 2" }) } }, { notification: { reply_key: other } }] as Options[]) {
+    for (const options of [{}, { fail: new QueryError(`${DB_WORDS} ${PASSWORD}`, 400, "QUERY_FAILED") }, { granted: false }, { notification: { requested_by: "user-8" } }] as Options[]) {
       const env = setup("run-query", options);
       const answer = await env.handler(env.payload);
-      clear.push(JSON.stringify({ ok: answer.ok, code: answer.code }), ...env.logged);
+      clear.push(JSON.stringify(answer.error ?? {}), ...env.logged);
       expect(JSON.stringify(answer)).not.toContain(PASSWORD);
       expect(env.logged.join("\n")).toContain("[sql-browser]");
-      for (const word of [env.client.replyKey, other, replyKeyDigest(env.client.replyKey), replyKeyDigest(other), String(env.payload.parameters_digest)]) expect(env.logged.join("\n")).not.toContain(word);
+      expect(env.logged.join("\n")).not.toContain(env.client.replyKey);
     }
     for (const word of ["needle-0001", "marker_table", ROW_VALUE, PASSWORD]) expect(clear.join("\n")).not.toContain(word);
   });
 
-  test("the durable read route leaves an ephemeral action alone: it runs only through its execute call", async () => {
-    const env = setup("run-query", { action: { status: "pending" } });
-    const outcome = await env.durable({ ...env.payload, action: "service:action:create" });
-    expect(outcome).toMatchObject({ status: "ignored", code: "ACTION_IS_EPHEMERAL" });
-    expect(env.patches).toEqual([]);
-    expect(env.ran).toEqual([]);
+  test("the durable read route leaves a sync action alone, its result persisted or not: it runs only through its execute call", async () => {
+    for (const annotations of [SYNC, { execution: "sync" }]) {
+      const env = setup("run-query", { action: { status: "pending", results: {} }, specs: SPECS.map((spec) => ({ ...spec, annotations })) });
+      const outcome = await env.durable({ ...env.payload, action: "service:action:create" });
+      expect(outcome).toMatchObject({ status: "ignored", code: "ACTION_IS_SYNC" });
+      expect(env.patches).toEqual([]);
+      expect(env.ran).toEqual([]);
+    }
   });
 
-  test("so does run-statement, for a specification declared ephemeral", async () => {
-    const specs = SPECS.map((spec) => (spec.slug === "run-statement" ? { ...spec, annotations: EPHEMERAL } : spec));
+  test("so does run-statement, for a specification declared sync", async () => {
+    const specs = SPECS.map((spec) => (spec.slug === "run-statement" ? { ...spec, annotations: SYNC } : spec));
     const env = setup("run-statement", { action: { status: "pending" }, specs });
     const outcome = await env.statement({ ...env.payload, action: "service:action:create" });
-    expect(outcome).toMatchObject({ status: "ignored", message: expect.stringContaining("ACTION_IS_EPHEMERAL") });
+    expect(outcome).toMatchObject({ status: "ignored", message: expect.stringContaining("ACTION_IS_SYNC") });
     expect(env.patches).toEqual([]);
     expect(env.ran).toEqual([]);
   });
 });
 
 describe("the pieces", () => {
-  test("the digest is service-api's, byte for byte (the same library, the same vectors)", () => {
-    expect(parametersDigest({ z: { b: 1, a: [2, { d: 1, c: " " }] }, a: "x" })).toBe("8a0ea6255ba1491d5b232110dd739b5764a684d9348e779c613868b9e36d670a");
-    expect(parametersDigest({ sql: "select 1", limit: 50, reply_key: "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM" })).toBe("e36514e72766edf6e3e100aec752b03dcc761eb0ecd401f6b29d5b0fa13151bc");
-    expect(parametersDigest(undefined)).toBe("44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a");
-    expect(parametersDigest({ limit: 200, sql: "select 1" })).toBe(parametersDigest({ sql: "select 1", limit: 200 }));
-  });
-
-  test("the reply key digest is sha256 of the key's 43 characters, in lowercase hex", () => {
-    expect(replyKeyDigest("e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM")).toBe("68f5107599af0a2b77c91b3a36db3a55af80fd5e08944aa7857d0acb2f0c4f87");
-  });
-
-  test("which payloads are executions; every code this worker answers is one service-api accepts", () => {
-    expect(isEphemeralPayload({ action: EXECUTE_ACTION })).toBe(true);
-    for (const action of ["service:action:create", "service:action:update", undefined]) expect(isEphemeralPayload({ action, specification: { slug: "run-query" } })).toBe(false);
-    for (const code of ["ACTION_NOT_IN_PROGRESS", "NOT_ACTION_CREATOR", "PARAMETERS_MISMATCH", "REPLY_KEY_MISMATCH", "NOT_A_READ_ACTION", "ACTION_NOT_EPHEMERAL", "EXECUTION_EXPIRED", "LINK_NOT_READY", "ALREADY_TAKEN", "WORKER_BUSY", "QUERY_TIMEOUT", "QUERY_FAILED", "WRITE_STATEMENT", "DESTRUCTIVE_STATEMENT", "RESULT_TOO_LARGE", "WORKER"]) expect(WIRE_CODE.test(code)).toBe(true);
+  test("which payloads are executions; every code this worker answers has the wire form", () => {
+    expect(isSyncPayload({ action: EXECUTE_ACTION })).toBe(true);
+    for (const action of ["service:action:create", "service:action:update", undefined]) expect(isSyncPayload({ action, specification: { slug: "run-query" } })).toBe(false);
+    for (const code of ["ACTION_NOT_IN_PROGRESS", "NOT_ACTION_CREATOR", "NOT_A_READ_ACTION", "ACTION_NOT_SYNC", "EXECUTION_EXPIRED", "LINK_NOT_READY", "ALREADY_TAKEN", "WORKER_BUSY", "QUERY_TIMEOUT", "QUERY_FAILED", "WRITE_STATEMENT", "DESTRUCTIVE_STATEMENT", "RESULT_TOO_LARGE", "WORKER"]) expect(WIRE_CODE.test(code)).toBe(true);
   });
 });

@@ -24,7 +24,7 @@ import type { ResolveConnection } from "./connection";
 import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError, REPORT_RETRY_MS } from "./platform";
 import { type Database, QueryError, redact } from "./postgres";
 import { logText } from "./logText";
-import { CommandError, SQL_MAX, isEphemeral } from "./protocol";
+import { CommandError, SQL_MAX, isSyncSpecification } from "./protocol";
 
 export const STATEMENT_ACTION = "run-statement";
 export const STATEMENT_KINDS = ["write", "destructive"] as const;
@@ -81,8 +81,8 @@ async function verify(platform: Platform, linkId: string, actionId: string): Pro
   if (!link.specification_id) throw new CommandError(`link ${linkId} names no specification`, 409, "LINK_NOT_READY");
   const specification = (await platform.listLinkActionSpecifications(link.specification_id)).find((spec) => spec.id === action.specification_id);
   if (specification?.slug !== STATEMENT_ACTION) throw new CommandError(`action ${actionId} is not the link's ${STATEMENT_ACTION} action`, 403, "NOT_A_STATEMENT_ACTION");
-  // A specification declared ephemeral is never run from a notification: the delivery is left alone.
-  if (isEphemeral(specification)) throw new CommandError(`action ${actionId} is ephemeral: it runs only through its execute call`, 409, "ACTION_IS_EPHEMERAL");
+  // A specification declared sync is never run from a notification: the delivery is left alone.
+  if (isSyncSpecification(specification)) throw new CommandError(`action ${actionId} is synchronous: it runs only through its execute call`, 409, "ACTION_IS_SYNC");
   if (link.status !== "active" && link.status !== "updating") throw new CommandError(`link ${linkId} is not active (status ${link.status ?? "unknown"})`, 409, "LINK_NOT_READY");
   // At most once: a run leaves its claim (or a refusal) in `results`, and service-api merges results
   // key by key, so no PATCH removes them. A `pending` action with results was set back to pending.
