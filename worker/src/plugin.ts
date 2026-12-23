@@ -3,7 +3,7 @@
  *
  *   1. sync-action: every `service:action:execute` delivery, the synchronous execution of a read
  *      (syncAction.ts), answered on stdout in the same call, sealed to the reply key the execute call
- *      stored on the action; never a PATCH, and never another route, whatever its slug.
+ *      stored on the action, which its PATCHes only move; never another route, whatever its slug.
  *   2. read-action: `describe-database` and `run-query` (readAction.ts) when their specification is
  *      not sync, its result sealed to the browser tab that asked for it.
  *   3. run-statement: the link's `run-statement` action (statement.ts), every write, run and reported

@@ -68,6 +68,25 @@ describe("platform", () => {
     expect((error as Error).message).toContain("HTTP 413");
   });
 
+  test("moving a link action answers the action as the PATCH left it; a refusal carries its HTTP status, and no answer in time is not a PlatformError", async () => {
+    let answer: (signal?: AbortSignal | null) => Promise<Response> = async () => new Response(JSON.stringify({ id: "act-1", status: "in_progress" }), { status: 200 });
+    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) =>
+      String(url).endsWith("/token") ? new Response(JSON.stringify({ access_token: "t" }), { status: 200 }) : answer(init?.signal)) as typeof fetch;
+    const client = createPlatform({ apiUrl: "https://api.test", apiKey: "k", fetchImpl });
+    const move = () => client.moveLinkAction("lnk-1", "act-1", { status: "in_progress" }, 20);
+    expect(await move()).toEqual({ id: "act-1", status: "in_progress" });
+    for (const status of [409, 503]) {
+      answer = async () => new Response("no", { status });
+      expect(await move().catch((e: unknown) => e)).toMatchObject({ name: "PlatformError", status, code: "PLATFORM" });
+    }
+    answer = (signal) => new Promise((_, reject) => signal!.addEventListener("abort", () => reject(signal!.reason)));
+    for (const call of [move, () => client.getLinkAction("lnk-1", "act-1", 20)]) {
+      const error = await call().catch((e: unknown) => e);
+      expect(error).toMatchObject({ name: "TimeoutError" });
+      expect(error).not.toBeInstanceOf(PlatformError);
+    }
+  });
+
   test("only an explicit true is a grant", async () => {
     for (const body of [{ granted: false }, { granted: "true" }, {}]) {
       const { fetchImpl } = recordingFetch(() => new Response(JSON.stringify(body), { status: 200 }));

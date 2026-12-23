@@ -8,11 +8,12 @@
  *
  * The stand-in answers what the worker asks the platform: the token exchange, the action, the link
  * (active) and its action specifications (the service's, see actionsDir), authz (granted), and the
- * worker's PATCHes, merged as service-api merges them. It grants everything: it proves the worker's
+ * worker's PATCHes, merged as service-api merges them (a read's end replaces its results). It grants everything: it proves the worker's
  * path, not anyone's permissions.
  *
- * A read is synchronous, so it runs as its execute call does: the action is `in_progress` with the
- * parameters given here and a fresh reply key in `results.execution_input`, and the worker gets a
+ * A read is synchronous, so it runs as its execute call does: the action is `pending` with the
+ * parameters given here and, in `results`, a fresh reply key (`execution_input`) and when the execution
+ * expires (`execution_expires_at`), and the worker gets a
  * `service:action:execute` delivery with identifiers only. run-statement is durable: the action is `pending`
  * and the worker gets its `service:action:create` notification.
  *
@@ -23,6 +24,7 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { syncTimeoutMs } from "../src/protocol";
 import { type Sealed, createReplyKey, openSealed } from "../src/seal";
 import { actionsDir, DEV_DATABASE_URL as NAME, devDatabaseUrl, root } from "./database-url";
 
@@ -48,16 +50,15 @@ const client = createReplyKey();
 const read = slug !== "run-statement";
 const parameters: Record<string, unknown> =
   slug === "describe-database" ? {} : slug === "run-query" ? { sql, ...(extra === undefined ? {} : { limit: Number(extra) }) } : { sql, kind: extra ?? "write" };
-const action: { id: string; link_id: string; status: string; specification_id: string; created_by: string; parameters: Record<string, unknown>; results: Record<string, unknown>; updated_at: string } = {
+const action: { id: string; link_id: string; status: string; specification_id: string; created_by: string; parameters: Record<string, unknown>; results: Record<string, unknown> } = {
   id: ACTION,
   link_id: LINK,
-  // A read as its execute call leaves it: in_progress, with the call's execution_input.
-  status: read ? "in_progress" : "pending",
+  status: "pending",
   specification_id: specification.id,
   created_by: USER,
   parameters,
-  results: read ? { execution_input: { reply_key: client.replyKey } } : {},
-  updated_at: new Date().toISOString(),
+  // A read as its execute call leaves it: with the call's execution_input, until it expires.
+  results: read ? { execution_input: { reply_key: client.replyKey }, execution_expires_at: new Date(Date.now() + syncTimeoutMs(specification)).toISOString() } : {},
 };
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const merge = (into: Record<string, unknown>, from: Record<string, unknown>): Record<string, unknown> => {
@@ -78,7 +79,9 @@ const platform = Bun.serve({
       if (request.method === "PATCH") {
         const report = (await request.json()) as { status?: string; results?: Record<string, unknown> };
         if (report.status) action.status = report.status;
-        if (report.results) merge(action.results, report.results);
+        // The end of a read replaces what its execution stored.
+        if (read && report.status !== "in_progress") action.results = report.results ?? {};
+        else if (report.results) merge(action.results, report.results);
       }
       return json(action);
     }
@@ -89,7 +92,7 @@ const platform = Bun.serve({
 
 const link = { id: LINK, specification: { id: LINK_SPECIFICATION, slug: "database-user" } };
 const document = read
-  ? { notification: { id: ACTION, action: "service:action:execute", type: "custom", entity_nrn: NRN, created_by: USER, requested_by: USER, specification: { id: specification.id, slug }, link, service: { id: "dev-service" } } }
+  ? { notification: { id: ACTION, action: "service:action:execute", type: "custom", entity_nrn: NRN, created_by: USER, requested_by: USER, execution_expires_at: action.results.execution_expires_at, specification: { id: specification.id, slug }, link, service: { id: "dev-service" } } }
   : { notification: { id: ACTION, action: "service:action:create", slug, status: "pending", type: "custom", parameters, specification: { id: specification.id, slug }, link, service: { id: "dev-service" }, user: { id: 1 }, entity_nrn: NRN } };
 const command = process.env.SQL_BROWSER_DEV_WORKER?.split(" ") ?? [process.execPath, join(root, "src/index.ts")];
 const worker = Bun.spawn(command, {

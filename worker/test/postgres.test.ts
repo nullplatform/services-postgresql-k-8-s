@@ -498,6 +498,34 @@ describe("a request's time left (RequestOptions): the shorter of it and the work
     }
   });
 
+  test("onTurn runs with the turn in hand and before the connection opens, never without a turn; if it throws or takes all the time left, nothing connects and the turn comes back", async () => {
+    let clock = 0;
+    const holder = await standIn("hold");
+    const target = await standIn("drop");
+    const one = createPostgres({ maxConcurrent: 1, connectTimeoutMs: 5000, deadlineMs: 5000, now: () => clock, warn: () => {} });
+    const holding = one.query(at(holder.address), "SELECT 1", 1).catch(() => {});
+    const calls: Array<[number, number]> = [];
+    const onTurn = async (leftMs: number) => void calls.push([leftMs, target.reached()]);
+    try {
+      expect(await failure(one.describe(at(target.address), { timeLeftMs: 50, onTurn }))).toMatchObject({ code: "WORKER_BUSY" });
+      expect(calls).toEqual([]);
+      holder.release();
+      await holding;
+      const refused = new QueryError("refused", 409, "REFUSED");
+      expect(await failure(one.describe(at(target.address), { timeLeftMs: 1000, onTurn: () => Promise.reject(refused) }))).toBe(refused);
+      expect(await failure(one.query(at(target.address), "SELECT 1", 1, "read", { timeLeftMs: 1000, onTurn: async () => void (clock += 1000) }))).toMatchObject({ status: 408, code: "QUERY_TIMEOUT" });
+      expect(target.reached()).toBe(0);
+      // The one turn is free after both: this request takes it at once.
+      expect(await failure(one.query(at(target.address), "SELECT 1", 1, "read", { timeLeftMs: 1000, onTurn }))).toMatchObject({ code: "DATABASE_UNREACHABLE" });
+      expect([calls, target.reached()]).toEqual([[[1000, 0]], 1]);
+    } finally {
+      holder.release();
+      await holding;
+      await holder.close();
+      await target.close();
+    }
+  });
+
   test("a request still running when its time left is up is dropped then, query or describe: QUERY_TIMEOUT, and its turn comes back", async () => {
     const silent = await standIn("hold");
     const target = await standIn("drop");

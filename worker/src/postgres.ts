@@ -99,6 +99,12 @@ export interface RequestOptions {
    * dropped as QUERY_TIMEOUT. Without it, only the worker's own `deadlineMs` holds.
    */
   timeLeftMs?: number;
+  /**
+   * Runs once the request has its turn, before the connection opens, with the milliseconds the request
+   * has left; it counts against them. If it throws, the turn is given back, nothing connects and the
+   * request ends with that error.
+   */
+  onTurn?: (leftMs: number) => Promise<void>;
 }
 
 export interface Database {
@@ -363,15 +369,26 @@ export function createPostgres({
    * connection is dropped, which is the only way to stop it, and the server rolls back what a
    * dropped connection leaves.
    */
-  async function inTransaction<T>(connection: DatabaseConnection, mode: TransactionMode, work: (client: pg.Client, abandon: (error: QueryError) => void) => Promise<T>, { timeLeftMs }: RequestOptions = {}): Promise<T> {
+  async function inTransaction<T>(connection: DatabaseConnection, mode: TransactionMode, work: (client: pg.Client, abandon: (error: QueryError) => void) => Promise<T>, { timeLeftMs, onTurn }: RequestOptions = {}): Promise<T> {
     const called = now();
     await turn(timeLeftMs === undefined ? deadlineMs : Math.min(deadlineMs, timeLeftMs));
     // With the turn in hand and before the connection opens: a turn that came once the caller had
     // no time left runs nothing, and one that came in time runs no longer than what is left.
-    const left = timeLeftMs === undefined ? deadlineMs : Math.min(deadlineMs, timeLeftMs - (now() - called));
+    const leftNow = () => (timeLeftMs === undefined ? deadlineMs : Math.min(deadlineMs, timeLeftMs - (now() - called)));
+    let left = leftNow();
     if (left <= 0) {
       leave();
       throw new QueryError(`a turn on the database came only after the ${timeLeftMs} ms this request had: nothing ran, try again`, 429, "WORKER_BUSY");
+    }
+    if (onTurn) {
+      try {
+        await onTurn(left);
+        left = leftNow();
+        if (left <= 0) throw new QueryError(`the ${timeLeftMs} ms this request had ran out before the database was asked`, 408, "QUERY_TIMEOUT");
+      } catch (error) {
+        leave();
+        throw error;
+      }
     }
     let abandon!: (error: QueryError) => void;
     // Bytes received since the driver last read a whole message: a row, a command tag, a notice.
