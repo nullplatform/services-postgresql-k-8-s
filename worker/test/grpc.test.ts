@@ -93,6 +93,12 @@ describe("over the agent's gRPC protocol, without a connection resolver", () => 
     expect(requests).toBe(0);
   });
 
+  test("an execution refused with `error` is still a delivered command: the agent gets the answer as text, not a failure", async () => {
+    const response = await plugin.execute({ notification: { id: "act-1", action: "service:action:execute", requested_by: "u-1", specification: { id: "as-1", slug: "run-query" }, link: { id: "lnk-1" } } });
+    expect(response.result).toEqual({ success: true, data: { stdout: '{"error":{"code":"SQL_BROWSER_NOT_CONFIGURED"}}' }, error: "", errorCode: "", exitCode: 0 });
+    expect(requests).toBe(0);
+  });
+
   test("the service's own custom link actions still run bash", async () => {
     const before = ran();
     const response = await plugin.execute({ notification: { id: "act-9", action: "service:action:create", slug: "run-ddl-query", type: "custom", specification: { id: "as-9", slug: "run-ddl-query" }, link: { id: "lnk-1" } } });

@@ -37,6 +37,21 @@ describe("platform", () => {
     ]);
   });
 
+  test("the action specifications read `fresh` skip the cache and replace what it holds", async () => {
+    let annotations: Record<string, unknown> = {};
+    const { seen, fetchImpl } = recordingFetch(() => new Response(JSON.stringify({ results: [{ id: "as-1", slug: "run-query", annotations }] }), { status: 200 }));
+    const client = createPlatform({ apiUrl: "https://api.test", apiKey: "k", fetchImpl });
+    expect(await client.listLinkActionSpecifications("ls-1")).toEqual([{ id: "as-1", slug: "run-query", annotations: {} }]);
+    annotations = { execution: "sync", persist_result: false };
+    // Cached: still what was read first.
+    expect(await client.listLinkActionSpecifications("ls-1")).toEqual([{ id: "as-1", slug: "run-query", annotations: {} }]);
+    expect(await client.listLinkActionSpecifications("ls-1", { fresh: true })).toEqual([{ id: "as-1", slug: "run-query", annotations }]);
+    // And the cache now holds what the fresh read found.
+    expect(await client.listLinkActionSpecifications("ls-1")).toEqual([{ id: "as-1", slug: "run-query", annotations }]);
+    const list = "GET https://api.test/link_specification/ls-1/action_specification?limit=100";
+    expect(seen.slice(1)).toEqual([list, list]);
+  });
+
   test("reports on a link action with a PATCH of the report as it is; a refusal is a PlatformError", async () => {
     const bodies: unknown[] = [];
     const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
@@ -51,6 +66,25 @@ describe("platform", () => {
     const error = await client.updateLinkAction("lnk-1", "act-1", report).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(PlatformError);
     expect((error as Error).message).toContain("HTTP 413");
+  });
+
+  test("moving a link action answers the action as the PATCH left it; a refusal carries its HTTP status, and no answer in time is not a PlatformError", async () => {
+    let answer: (signal?: AbortSignal | null) => Promise<Response> = async () => new Response(JSON.stringify({ id: "act-1", status: "in_progress" }), { status: 200 });
+    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) =>
+      String(url).endsWith("/token") ? new Response(JSON.stringify({ access_token: "t" }), { status: 200 }) : answer(init?.signal)) as typeof fetch;
+    const client = createPlatform({ apiUrl: "https://api.test", apiKey: "k", fetchImpl });
+    const move = () => client.moveLinkAction("lnk-1", "act-1", { status: "in_progress" }, 20);
+    expect(await move()).toEqual({ id: "act-1", status: "in_progress" });
+    for (const status of [409, 503]) {
+      answer = async () => new Response("no", { status });
+      expect(await move().catch((e: unknown) => e)).toMatchObject({ name: "PlatformError", status, code: "PLATFORM" });
+    }
+    answer = (signal) => new Promise((_, reject) => signal!.addEventListener("abort", () => reject(signal!.reason)));
+    for (const call of [move, () => client.getLinkAction("lnk-1", "act-1", 20)]) {
+      const error = await call().catch((e: unknown) => e);
+      expect(error).toMatchObject({ name: "TimeoutError" });
+      expect(error).not.toBeInstanceOf(PlatformError);
+    }
   });
 
   test("only an explicit true is a grant", async () => {

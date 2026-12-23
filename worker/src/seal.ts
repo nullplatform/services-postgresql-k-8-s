@@ -3,8 +3,9 @@
  * for it holds, so what service-api keeps on the action (readable by anyone with
  * `service:action:read` on the link, and copied wherever actions are copied) is ciphertext.
  *
- * The plugin makes a fresh X25519 key pair per action and sends its public key as the action's
- * `reply_key` (base64url, no padding). Per result the worker:
+ * The plugin makes a fresh X25519 key pair and sends its public key as `reply_key` (base64url, no
+ * padding): for a durable read, one per action, as its parameter; for a sync read, one per
+ * execute call, in the call's `execution_input` (syncAction.ts). Per result the worker:
  *
  *   (sk_w, pk_w) = a fresh X25519 key pair
  *   shared       = X25519(sk_w, reply_key)                     an all-zero secret is refused

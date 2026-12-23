@@ -7,27 +7,31 @@ link, and runs the postgres-db bash entrypoint for every other command, as worke
 operation is a link action** of that link (a custom action of the link specification, `database-user` of `postgres-db`):
 the plugin creates it, service-api notifies the agent, the agent hands it to this worker, and the worker reports on the
 action itself. No catalog specification, entity or execution is involved. The link action flow and the sealed results
-are the same as the S3 browser worker's.
+are the same as the S3 browser worker's. The two reads are synchronous link actions: executed by the plugin and
+answered in that call, their result never stored (see [below](#the-reads-are-synchronous-srcsyncactionts)).
 
-It answers three routes, tried in order:
+It answers four routes, tried in order:
 
 | Route ([`src/plugin.ts`](src/plugin.ts)) | Takes | Does |
 |---|---|---|
-| `read-action` ([`src/readAction.ts`](src/readAction.ts)) | a link action whose `specification.slug` is `describe-database` or `run-query` | reads the database READ ONLY and stores the answer on the action, **sealed** to the requester |
+| `sync-action` ([`src/syncAction.ts`](src/syncAction.ts)) | every `action: "service:action:execute"` delivery: a sync `describe-database` or `run-query` | reads the database READ ONLY and answers on stdout, **sealed** to the reply key the execute call stored on the action; claims the action and ends it, with no result |
+| `read-action` ([`src/readAction.ts`](src/readAction.ts)) | a link action whose `specification.slug` is `describe-database` or `run-query` | reads the database READ ONLY and stores the answer on the action, **sealed** to the requester; leaves a sync one alone |
 | `run-statement` ([`src/statement.ts`](src/statement.ts)) | a link action whose `specification.slug` is `run-statement` | runs one write, committed, and stores what it did (never rows) |
 | `execute` ([`src/bridge.ts`](src/bridge.ts)) | everything else: the postgres-db service and link actions, any other command | on the service's pin, the **postgres-db bash entrypoint**, run exactly as worker-bridge v2.0.7 runs it ([The bash route](#the-bash-route)); on the query explorer's pin, nothing: `ignored` (`SQL_BROWSER_ONLY`) |
 
-The first two match by `specification.slug` alone, and run only on a worker with a connection resolver
-(`SQL_BROWSER_RESOLVER`, see [Two pins of one image](#two-pins-of-one-image)); a worker without one answers them
-`ignored` (`SQL_BROWSER_NOT_CONFIGURED`) without a single request. One without a string `id` or a `link.id` is answered
-`ignored` by its route without a request. None of the three ever reaches bash, and a worker with a resolver runs no
-bash at all. What reaches the agent from them (the
-route's stdout) is a summary: `{ action_id, status: success | failed | ignored, code?, message }`, never the statement,
-the rows or the database's words.
+The first matches by its action alone and the next two by `specification.slug` alone, and they run only on a worker
+with a connection resolver (`SQL_BROWSER_RESOLVER`, see [Two pins of one image](#two-pins-of-one-image)); a worker
+without one answers the next two `ignored` (`SQL_BROWSER_NOT_CONFIGURED`) and an execution `{ error: { code:
+"SQL_BROWSER_NOT_CONFIGURED" } }`, without a single request. One of the next two without a string `id` or a `link.id` is
+answered `ignored` by its route without a request. None of the three ever reaches bash, and a worker with a resolver
+runs no bash at all. What the two durable routes hand the agent (their stdout) is a summary: `{ action_id, status:
+success | failed | ignored, code?, message }`, never the statement, the rows or the database's words. The sync
+route's stdout is its sealed answer (see [below](#the-reads-are-synchronous-srcsyncactionts)).
 
 ```
 src/index.ts       environment → resolver (or none) → createWorker → main (describe, exec or gRPC serve)
-src/plugin.ts      definePlugin: the three routes; keeps the delivered document for the bash route
+src/plugin.ts      definePlugin: the four routes; keeps the delivered document for the bash route
+src/syncAction.ts  the reads as sync actions: verified against service-api, answered on stdout, sealed
 src/bridge.ts      the bash entrypoint: worker-bridge's command line, environment and answer
 src/readAction.ts  describe-database and run-query: verify, claim, authz, run, seal, report
 src/statement.ts   run-statement: verify, claim (with settle), authz, run, report
@@ -100,9 +104,103 @@ plugin ── polls GET /link/{id}/action/{actionId} until it ended; opens `seal
 ```
 
 The notification only says WHICH action to run: its `id` and `link.id` (and `specification.slug`, for routing). The
-action, its specification and its parameters are read back from service-api with the agent's key, never cached; the
-envelope's own `parameters` are ignored. An approval configured on `service:action:create` holds the action in
-`pending_create`; the worker leaves it alone and runs it on the notification that follows the approval (`pending`).
+action and its parameters are read back from service-api with the agent's key, never cached, and its specification from
+the link specification's action specifications, cached for an hour; the envelope's own `parameters` are ignored. An
+approval configured on `service:action:create` holds the action in `pending_create`; the worker leaves it alone and runs
+it on the notification that follows the approval (`pending`).
+
+## The reads are synchronous (`src/syncAction.ts`)
+
+`describe-database` and `run-query` declare
+`"annotations": { "execution": "sync", "persist_result": false, "timeout_ms": 20000 }`. Their parameters hold no
+`reply_key`. A sync action is executed and answered in one call, and runs at most once; with `persist_result: false` its
+result is never stored. service-api notifies nobody when one reaches `pending` (at once, or after its approval). Its
+creator executes it, from any tab and at any later time, with a key pair made for that one call:
+
+```
+plugin ── POST /link/{id}/action { specification_id, parameters } ──▶ service-api: pending | pending_create (approval)
+plugin ── POST /link/{id}/action/{actionId}/execute { execution_input: { reply_key } } ──▶ service-api: the creator?
+          still pending, held for this execution (one at a time): results { execution_input, execution_expires_at }
+service-api ── notification (source service), sync, one responder, response not stored ──▶ agent ──▶ this worker
+worker ── GET the action, the link and its action specifications; GET /authz ──▶ service-api
+worker ── resolveConnection(link); a turn on the database
+worker ── PATCH in_progress (the claim) ──▶ service-api: the parameters and the reply key
+worker ── the read ──▶ PostgreSQL (READ ONLY, as below)
+worker ── PATCH success | failed { error: { code } } (the close) ──▶ service-api
+worker ── stdout { sealed } | { error: { code }, sealed? } ──▶ agent ──▶ service-api
+service-api ── 200, the action at its status, with that answer as its results ──▶ plugin
+```
+
+`reply_key` is an X25519 public key in base64url without padding (`^[A-Za-z0-9_-]{43}$`). service-api never reads inside
+`execution_input`: it serves it on the action, verbatim, and in its answer to the claim, where the worker reads the key.
+The close replaces it: an action that ended stores `{}`, or `{ error: { code } }` when it failed.
+
+A top-level `error` object in the answer makes it a failure; anything else is the result, which service-api checks
+strictly against the specification's `results.schema`. The reads' schema requires `sealed` (`v`, `epk`, `iv`, `ct`) and
+refuses any other key at both levels, so an answer that was not sealed is refused (`invalid_output`). The answer is text
+on the worker's stdout: for the SDK and the agent, one with `error` is still a command that succeeded.
+
+The worker moves the action, as a durable one: `in_progress` right before the read runs, `success` or `failed` before it
+answers. What stops an execution before that leaves the action `pending`, and its creator can execute it again with a
+new key pair and no new approval:
+
+| Before the claim | The action | Codes |
+|---|---|---|
+| the delivery does not match the action, or the action is not to be run | left as it is | `BAD_REQUEST` (a malformed delivery, or no usable reply key), `ACTION_NOT_PENDING`, `NOT_ACTION_CREATOR`, `NOT_A_READ_ACTION`, `ACTION_NOT_SYNC`, `ALREADY_TAKEN` |
+| another execution may go through | left `pending` | `WORKER_BUSY`, `EXECUTION_EXPIRED`, `LINK_NOT_READY`, `LINK_NOT_FOUND`, `NOT_FOUND`, `FORBIDDEN`, `PERMISSION_CHECK_FAILED`, `NO_CREDENTIALS`, `PLATFORM`, `WORKER` |
+| service-api refuses the claim (409): another run has the action, or the execution's time is over | as service-api has it | `CLAIM_LOST` |
+| every execution would be refused the same way | claimed and ended `failed` | `BAD_REQUEST` (the parameters), `LINK_ACCESS_DENIED`, `WRITE_STATEMENT`, `DESTRUCTIVE_STATEMENT`, `SERVICE_NOT_SUPPORTED` |
+
+After the claim every failure ends the action `failed`.
+
+The delivery carries identifiers only (`id`, `link.id`, `specification.slug`, `created_by`, `requested_by`, the
+specification ids and slugs, and `execution_expires_at`, which tells the action's executions apart), never the parameters nor the execution input. Per delivery, failing closed:
+
+1. Every `action: "service:action:execute"` is the `sync-action` route's, whatever its slug: none reaches a durable
+   route. A delivery without a well-formed action id, link id, slug or `requested_by` is `BAD_REQUEST`, with no call.
+   The execution (action id and `execution_expires_at`) is taken in this process before the first await
+   (`ALREADY_TAKEN`).
+2. `GET /link/{id}/action/{id}`, never cached: the action is this link's and `pending` (`ACTION_NOT_PENDING`: a delivery
+   repeated after the first claimed the action is refused here); its `created_by` is the delivery's `requested_by`
+   (`NOT_ACTION_CREATOR`).
+3. Its specification is one of the link specification's reads, the slug the delivery names (`NOT_A_READ_ACTION`), and
+   declares `execution: sync` and `persist_result: false` (`ACTION_NOT_SYNC`). The link specification's action
+   specifications are cached for an hour; when the cached list does not hold the specification as such it is read
+   again, once, before either refusal, so one created or changed since is found. The link is active or updating
+   (`LINK_NOT_READY`); the execution that holds the action is the delivery's, its `results.execution_expires_at` the
+   very string delivered (`EXECUTION_EXPIRED`: a late delivery never runs a later execution), with a usable
+   `results.execution_input.reply_key` (`BAD_REQUEST`).
+4. The parameters follow the read's rules, `/authz` grants `service:link:read` to the creator, the link's connection
+   resolves and the statement classifies as a read.
+5. The claim: with a turn on the database in hand and before the connection opens,
+   `PATCH { status: in_progress }`, each try given up after 5 s. service-api accepts it once, and only until
+   `execution_expires_at` on its own clock, so a late or repeated delivery runs nothing. What it answers holds the
+   reply key the answer is sealed to and the parameters the read runs with: others than the ones checked in step 4 are
+   `BAD_REQUEST`, and nothing runs. A claim with no clear answer (no answer in time, a cut connection, a 5xx) may have
+   been stored, so the action is read again, for as long as the database step's time lasts: `in_progress` with the
+   delivery's `execution_expires_at`, the claim is this one and the read runs with that action's parameters and reply
+   key; `pending` with it, it is claimed again (a 409 then may be the first claim, stored late: the action is read once
+   more); anything else is `CLAIM_LOST`. If the action cannot be read, nothing runs (`PLATFORM`), and it stays
+   `in_progress` if the claim was stored. Any other 4xx, or a 409 on a first claim, is not tried again.
+6. The database exactly as a durable read (READ ONLY, the same caps). Its limits sit under the 20 s timeout: 3 s to
+   connect, 10 s of `statement_timeout`. service-api stops waiting after the specification's `timeout_ms` (15 s when it
+   names none), which the worker counts from the delivery's arrival on its own clock: it never compares it with
+   service-api's. The database step, the wait for a turn and the claim included, gets what is left of it, less 2 s for
+   the close and 2 s for the answer to travel back: 16 s of the 20 s, less steps 2 to 4. With nothing left by then the
+   read is `EXECUTION_EXPIRED`; with no turn while it lasts, `WORKER_BUSY`; neither claims the action or touches the
+   database. A read still running when it is up is stopped (`QUERY_TIMEOUT`).
+7. The answer is sealed (seal v1, bound to the action id) to the action's reply key. The plugin opens it with the
+   private half of that key pair and then drops it.
+8. The close: `PATCH { status: success }`, or `{ status: failed, results: { error: { code } } }`, never anything of the
+   answer. One with no answer in 2 s, or a 5xx, is tried again after 0.2 s, then 0.4, 0.8 and every second, until 2 s
+   before that time is up; a 4xx is not. The read never runs again. If the action cannot be closed, the worker
+   logs it and answers all the same.
+
+`error.code` is the worker's own (`QUERY_FAILED`, `WRITE_STATEMENT`, …), always `^[A-Z][A-Z0-9_]{0,63}$`. A refusal in
+steps 1–3, or of the claim, carries the code alone; from step 4 on, the details (the database's words, SQLSTATE,
+position) are only in `sealed`, never beside the code. Both durable routes leave an action whose
+specification is `sync` alone, its result persisted or not (`ACTION_IS_SYNC`, `ignored`, nothing written). A read whose
+specification is not `sync` still runs through the durable route below.
 
 ## The actions
 
@@ -111,14 +209,17 @@ several actions of one link do not wait for each other. That includes `run-state
 write waiting for its approval (or left `in_progress`) would block every other write of the link. PostgreSQL already runs concurrent statements safely, each in its own
 transaction; what parallel writes give up is an order between them, which an approval never guaranteed anyway. Their specifications are
 [`postgres-db/specs/links/database-user/actions/`](../postgres-db/specs/links/database-user/actions); every parameter schema refuses fields it does not
-declare.
+declare. As sync actions the reads take no `reply_key` parameter: the key comes with the execute call. A read
+whose specification is not sync declares `reply_key` among its parameters, which is where the durable route below
+reads it.
 
 In the worker, at most `SQL_BROWSER_MAX_CONCURRENT_REQUESTS` (8) of them hold a connection at once, whatever the link:
 the others wait their turn, in order of arrival, for as long as one request may take (the deadline: the connect
 timeout, two statement timeouts and 5 s, 28 s by default). One that gets no turn by then fails with `WORKER_BUSY`
-without touching the database. A request's own deadline starts once it has its turn.
+without touching the database. A request's own deadline starts once it has its turn. A sync read waits and
+runs no longer than its execution has left ([above](#the-reads-are-synchronous-srcsyncactionts), step 6).
 
-### `describe-database` — `{ reply_key }`
+### `describe-database` — no parameters
 
 Sealed `data`:
 
@@ -134,7 +235,7 @@ Sealed `data`:
 - At most **200 tables** and **3000 columns in total**; `truncated: true` when either cap cut it.
 - A schema with no table or view is not listed. Tables are listed whether or not the role may read them.
 
-### `run-query` — `{ sql, limit?, reply_key }`
+### `run-query` — `{ sql, limit? }`
 
 `sql`: required, not blank, at most 20000 characters, sent to the database exactly as written. `limit`: integer 1–1000,
 default 200. A statement that writes is refused before the database sees it, with the code the plugin offers
@@ -245,7 +346,7 @@ extension.
 | `ROLE_NOT_SUPPORTED` | `results.error.code` | the link's database role is a superuser (a link with admin access): see [Read-only](#read-only-what-enforces-it-and-what-it-does-not-cover) |
 | `ROLE_CHECK_FAILED` | `results.error.code` | the link's database role could not be checked, so nothing ran |
 | `RESULT_TOO_LARGE` | `results.error.code` | the sealed plaintext would pass 512 KiB, or one row passed `SQL_BROWSER_ROW_MAX_BYTES` (4 MiB) as the database sent it (for `run-statement`, the statement was rolled back) |
-| `WORKER_BUSY` | `results.error.code` | the worker was already running `SQL_BROWSER_MAX_CONCURRENT_REQUESTS` requests and none ended within the deadline; nothing ran |
+| `WORKER_BUSY` | `results.error.code` | the worker was already running `SQL_BROWSER_MAX_CONCURRENT_REQUESTS` requests and none ended within the deadline; nothing ran (a sync read is still `pending`) |
 | `REPORT_FAILED` | `results.error.code` | service-api refused the final report, or the action could not be read back before it |
 | `WORKER`, `PLATFORM`, connection resolver codes | `results.error.code` | anything else after the claim |
 
@@ -272,9 +373,10 @@ so no other library is used. The key and the AAD bind a sealed result to its act
 
 **What stays in clear on a read action**, readable with `service:action:read` on the link:
 
-- the parameters: the SQL text of `run-query`, its `limit`, and the `reply_key` (a public key: harmless). The SQL
-  cannot be a secret parameter: service-api masks secrets on every `GET` of an action, so the worker could no longer
-  read it back to verify it;
+- the parameters: the SQL text of `run-query`, its `limit` and, on a durable read, the `reply_key` (a public key:
+  harmless). The SQL cannot be a secret parameter: service-api masks secrets on every `GET` of an action, so the worker
+  could no longer read it back to verify it;
+- on a sync read, `results.execution_input` while it runs (the `reply_key`), and `results.error.code` if it failed;
 - `created_by`, the timestamps, the status, the claim token;
 - a generic message (`run-query started`, `the query ran; the result is sealed to the requester`,
   `run-query failed: <CODE>`), and `results.error.code` when it failed.
@@ -367,9 +469,9 @@ bun run lint
 ```
 
 Run one action through the real worker against the local database, with nullplatform replaced by a stand-in that lives
-for that one run ([`dev/run.ts`](dev/run.ts): token, the pending action with a fresh reply key, the link and its action
-specifications, authz granted, the worker's PATCHes merged). A read's sealed result is printed opened, as the plugin
-opens it:
+for that one run ([`dev/run.ts`](dev/run.ts): token, the action, the link and its action specifications, authz granted,
+the worker's PATCHes merged). A read runs as its execute call does: the action `pending` with a fresh reply key
+in `results.execution_input` until `execution_expires_at`, and a `service:action:execute` delivery. Its sealed answer is printed opened, as the plugin opens it:
 
 ```bash
 bun dev/run.ts describe-database
@@ -380,9 +482,10 @@ bun run build && SQL_BROWSER_DEV_WORKER=./dist/worker bun dev/run.ts run-query "
 
 Serve the query explorer plugin's real backend, with no organization ([`dev/serve.ts`](dev/serve.ts)): a stand-in for
 service-api that stays up. It answers the plugin (a service's links, their applications, the link specification's action
-specifications, `POST` and `GET` of link actions) and, for each action created, hands its notification to this worker,
-started once as the agent starts it (gRPC); it answers the worker's own calls (token, action GET and PATCH, link,
-action specifications, authz). Parameters are validated against the service's action specifications, a non-active link is refused as
+specifications, `POST` and `GET` of link actions, and `POST …/execute` `{ execution_input }` for a sync read, which
+answers the action, still `pending` when the worker did not claim it, and keeps none of its result) and, for each durable action created or
+sync one executed, hands it to this worker, started once as the agent starts it (gRPC); it answers the worker's
+own calls (token, action GET and PATCH, link, action specifications, authz). Parameters are validated against the service's action specifications, a non-active link is refused as
 service-api refuses it (`Only active links can execute custom actions`), and a `run-statement` waits for the last one
 to end. What could not be taken from code is marked `UNVERIFIED` in the file.
 
@@ -414,7 +517,8 @@ with `?plugin=<the plugin's origin>&service=postgres-db&api=http://127.0.0.1:554
    created with `POST /link_specification/{id}/action_specification`.
 3. **An agent channel** on source `service` whose filter routes `specification.slug` in `run-statement`, `run-query`,
    `describe-database` to the query explorer's pin (`SQL_BROWSER_RESOLVER` set); the service's own channel excludes
-   them (`specification.slug` `$nin` them).
+   them (`specification.slug` `$nin` them). The reads' `service:action:execute` deliveries come on the same source and
+   are synchronous with one responder: this has to be the only agent channel that matches them at the link's NRN.
 
 ## Known limits
 

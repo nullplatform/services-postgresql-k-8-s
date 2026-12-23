@@ -34,6 +34,8 @@ export interface Link {
 /** A link's custom action as service-api serializes it (`GET /link/{id}/action/{id}`). */
 export interface LinkAction {
   id: string;
+  /** The link the action belongs to: the action is read by its id, and the link in the path only authorizes the read. */
+  link_id?: string;
   status?: string;
   specification_id?: string;
   parameters?: Record<string, unknown> | null;
@@ -44,7 +46,8 @@ export interface LinkAction {
 
 /**
  * What a worker reports on a link action (`PATCH /link/{id}/action/{id}`); `results` is merged deep into
- * what is stored, so a key once set is never removed by a later report.
+ * what is stored, so a key once set is never removed by a later report; the report that ends a sync action
+ * replaces it.
  */
 export interface LinkActionReport {
   status?: "in_progress" | "success" | "failed";
@@ -56,6 +59,8 @@ export interface Specification {
   id: string;
   slug?: string;
   name?: string;
+  /** An action specification's annotations: `execution`, `persist_result` and `timeout_ms` say how its actions run (protocol.ts). */
+  annotations?: Record<string, unknown> | null;
 }
 
 export interface Platform {
@@ -65,12 +70,17 @@ export interface Platform {
   getLink(id: string, options?: { secrets?: boolean }): Promise<Link>;
   /** Whether a user holds a platform action at an NRN (`GET /authz?nrn=&action=&user_id=`). Never cached. */
   isActionGranted(userId: string, action: string, nrn: string): Promise<boolean>;
-  /** A link action, never cached: it decides whether the request is genuine. */
-  getLinkAction(linkId: string, actionId: string): Promise<LinkAction>;
-  /** The action specifications of a link specification (cached like a specification). */
-  listLinkActionSpecifications(linkSpecificationId: string): Promise<Specification[]>;
+  /** A link action, never cached: it decides whether the request is genuine. Given up after `timeoutMs`, when set. */
+  getLinkAction(linkId: string, actionId: string, timeoutMs?: number): Promise<LinkAction>;
+  /** The action specifications of a link specification: cached like a specification, unless `fresh`. */
+  listLinkActionSpecifications(linkSpecificationId: string, options?: { fresh?: boolean }): Promise<Specification[]>;
   /** Reports status, results and messages of a link action. */
   updateLinkAction(linkId: string, actionId: string, report: LinkActionReport): Promise<void>;
+  /**
+   * The same report, given up after `timeoutMs`, and the action as it left it. One service-api refuses
+   * is a PlatformError with the HTTP status it answered (409: the action may not make that move now).
+   */
+  moveLinkAction(linkId: string, actionId: string, report: LinkActionReport, timeoutMs: number): Promise<LinkAction>;
 }
 
 interface Options {
@@ -98,10 +108,10 @@ export function createPlatform({ apiUrl = "https://api.nullplatform.com", apiKey
   let session: { token: string; expiresAt: number } | null = null;
   const cache = new Map<string, { value: unknown; expiresAt: number }>();
 
-  async function token(): Promise<string> {
+  async function token(signal?: AbortSignal): Promise<string> {
     if (!apiKey) throw new PlatformError("NP_API_KEY is not set on this worker; the agent injects it at spawn", 500, "NO_CREDENTIALS");
     if (session && session.expiresAt > now() + 60_000) return session.token;
-    const response = await fetchImpl(`${base}/token`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ apikey: apiKey }) });
+    const response = await fetchImpl(`${base}/token`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ apikey: apiKey }), signal });
     if (!response.ok) throw new PlatformError(`token exchange failed: HTTP ${response.status}`);
     const body = (await response.json()) as { access_token?: string; token?: string; expires_in?: number };
     const value = body.access_token ?? body.token;
@@ -123,8 +133,8 @@ export function createPlatform({ apiUrl = "https://api.nullplatform.com", apiKey
   }
 
   /** A read that is never cached: it decides whether this request is genuine. */
-  async function fresh<T>(path: string): Promise<T> {
-    const response = await fetchImpl(`${base}${path}`, { headers: { authorization: `Bearer ${await token()}`, accept: "application/json" } });
+  async function fresh<T>(path: string, signal?: AbortSignal): Promise<T> {
+    const response = await fetchImpl(`${base}${path}`, { signal, headers: { authorization: `Bearer ${await token(signal)}`, accept: "application/json" } });
     if (response.status === 404) throw new PlatformError(`${path} not found`, 404, "NOT_FOUND");
     if (response.status === 403) throw new PlatformError(`${path} is not visible to this worker`, 403, "FORBIDDEN");
     if (!response.ok) throw new PlatformError(`${path} answered HTTP ${response.status}`);
@@ -145,18 +155,25 @@ export function createPlatform({ apiUrl = "https://api.nullplatform.com", apiKey
     return (await response.json()) as Link;
   }
 
-  async function patch(path: string, body: unknown): Promise<void> {
-    const response = await fetchImpl(`${base}${path}`, { method: "PATCH", headers: { authorization: `Bearer ${await token()}`, "content-type": "application/json", accept: "application/json" }, body: JSON.stringify(body) });
+  async function patch(path: string, body: unknown, signal?: AbortSignal): Promise<Response> {
+    const response = await fetchImpl(`${base}${path}`, { method: "PATCH", signal, headers: { authorization: `Bearer ${await token(signal)}`, "content-type": "application/json", accept: "application/json" }, body: JSON.stringify(body) });
     if (response.status === 403) throw new PlatformError(`${path} may not be updated by this worker`, 403, "FORBIDDEN");
-    if (!response.ok) throw new PlatformError(`PATCH ${path} answered HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`);
+    if (!response.ok) throw new PlatformError(`PATCH ${path} answered HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`, response.status);
+    return response;
   }
 
   const linkActionPath = (linkId: string, actionId: string) => `/link/${encodeURIComponent(linkId)}/action/${encodeURIComponent(actionId)}`;
 
   return {
-    getLinkAction: (linkId, actionId) => fresh<LinkAction>(linkActionPath(linkId, actionId)),
-    listLinkActionSpecifications: async (id) => (await get<{ results?: Specification[] }>(`/link_specification/${encodeURIComponent(id)}/action_specification?limit=100`, specificationTtlMs)).results ?? [],
-    updateLinkAction: (linkId, actionId, report) => patch(linkActionPath(linkId, actionId), report),
+    getLinkAction: (linkId, actionId, timeoutMs) => fresh<LinkAction>(linkActionPath(linkId, actionId), timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs)),
+    listLinkActionSpecifications: async (id, { fresh: uncached = false } = {}) => {
+      const path = `/link_specification/${encodeURIComponent(id)}/action_specification?limit=100`;
+      const page = uncached ? await fresh<{ results?: Specification[] }>(path) : await get<{ results?: Specification[] }>(path, specificationTtlMs);
+      if (uncached) cache.set(path, { value: page, expiresAt: now() + specificationTtlMs });
+      return page.results ?? [];
+    },
+    updateLinkAction: async (linkId, actionId, report) => void (await patch(linkActionPath(linkId, actionId), report)),
+    moveLinkAction: async (linkId, actionId, report, timeoutMs) => (await (await patch(linkActionPath(linkId, actionId), report, AbortSignal.timeout(timeoutMs))).json()) as LinkAction,
     getService: (id) => get<Service>(`/service/${encodeURIComponent(id)}`, cacheTtlMs),
     getSpecification: (id) => get<Specification>(`/service_specification/${encodeURIComponent(id)}`, specificationTtlMs),
     getLink,

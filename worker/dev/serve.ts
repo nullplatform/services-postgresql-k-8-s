@@ -9,8 +9,10 @@
  *
  *   plugin ── GET /link, GET /link/{id}, GET /application/{id},
  *             GET /link_specification/{id}/action_specification,
- *             POST /link/{id}/action, GET /link/{id}/action/{id} ──▶ this server
- *   this server ── the action's notification, over the agent's gRPC protocol ──▶ the worker
+ *             POST /link/{id}/action, GET /link/{id}/action/{id},
+ *             POST /link/{id}/action/{id}/execute ──▶ this server
+ *   this server ── a durable action's notification, or a sync one's execute delivery (answered
+ *             in the same call), over the agent's gRPC protocol ──▶ the worker
  *   worker ── POST /token, GET /link/{id}, GET /link_specification/{id}/action_specification,
  *             GET and PATCH /link/{id}/action/{id}, GET /authz ──▶ this server
  *             (then the database of dev/.env)
@@ -30,11 +32,25 @@
  * - the notification's exact fields (the SDK's link-action fixture is the model: id, action, slug,
  *   status, parameters, specification, link, service, user);
  * - approvals: every action is created `pending` and delivered at once (no `pending_create`).
+ *
+ * Sync actions (a specification with `annotations.execution: "sync"`: the two reads, both with
+ * `persist_result: false`) are created `pending` with no notification. `POST …/execute` with
+ * `{ execution_input }` by the creator reserves the action for that execution, storing
+ * `results: { execution_input, execution_expires_at }` and leaving it `pending`; it delivers the action's
+ * identifiers to the worker synchronously (never its parameters nor the execution input), and answers
+ * 200 with the action at the status the worker left it at, the worker's answer as its `results` in that
+ * response only. The worker moves the action with PATCH: to `in_progress` while the reservation lasts,
+ * and to `success` or `failed`, whose results (none, or `{ error: { code } }`) replace the stored ones.
+ * An action it did not claim is still `pending`, and can be executed again. UNVERIFIED: the
+ * execute endpoint is modeled on service-api's documented behavior (status codes, body and context
+ * fields), not its code. Not modeled: approvals, sync actions whose result is persisted, parameter
+ * masking for other readers.
  */
 import Ajv, { type ValidateFunction } from "ajv";
 import { type Spawn, startPluginProcess } from "@nullplatform/plugin/testing";
 import { randomUUID } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
+import { isSyncSpecification, syncTimeoutMs } from "../src/protocol";
 import { join } from "node:path";
 import { actionsDir, DEV_DATABASE_URL, devDatabaseUrl, root } from "./database-url";
 
@@ -124,6 +140,8 @@ interface ActionSpecification {
   type: string;
   parallelize: boolean;
   retryable: boolean;
+  /** `execution: "sync"`: run through `POST …/execute`, within `timeout_ms`. */
+  annotations?: { execution?: string; persist_result?: boolean; timeout_ms?: number };
   parameters: { schema: object };
   results: { schema: object };
 }
@@ -296,6 +314,8 @@ async function createAction(worker: Awaited<ReturnType<typeof startPluginProcess
   const action: Action = { id: randomUUID(), name: spec.name, slug: spec.slug, status: "pending", type: spec.type, specification_id: spec.id, link_id: target.id, parameters, results: {}, messages: [], created_by: USER_ID, managed: false, created_at: now, updated_at: now };
   actions.set(action.id, action);
   if (actions.size > ACTIONS_KEPT) actions.delete(actions.keys().next().value as string);
+  // A sync action reaching `pending` notifies nobody: the plugin runs it with POST …/execute.
+  if (isSyncSpecification(spec)) return Response.json(action);
 
   const started = Date.now();
   // Delivered after the answer, as service-api's notification is: the plugin polls the action.
@@ -306,14 +326,127 @@ async function createAction(worker: Awaited<ReturnType<typeof startPluginProcess
   return Response.json(action);
 }
 
+const executeError = (status: number, code: string, error: string, message: string) => new HttpError(status, code, error, message);
+/** The execute call's body: `execution_input`, optional, any JSON object of at most 4 KB serialized. */
+const executeBody = ajv.compile({ type: "object", additionalProperties: false, properties: { execution_input: { type: "object" } } });
+const EXECUTION_INPUT_MAX_BYTES = 4096;
+
+const failedWith = (code: string): Record<string, unknown> => ({ error: { code } });
+
+/**
+ * The results the caller gets for the worker's answer, as service-api reads it: a top-level `error`
+ * object is a failure, whose other keys are kept only when they satisfy the specification's
+ * `results.schema`; anything else is the result, which must satisfy it as it is (this ajv neither
+ * coerces nor strips).
+ */
+function resultsOf(answer: unknown, spec: ActionSpecification): Record<string, unknown> {
+  const validate = validators.get(spec.id)!.results;
+  if (!isObject(answer)) return failedWith("invalid_output");
+  if (isObject(answer.error)) {
+    const { error, ...rest } = answer;
+    return typeof answer.error.code === "string" ? (validate(rest) ? { error, ...rest } : { error }) : failedWith("invalid_output");
+  }
+  return validate(answer) ? answer : failedWith("invalid_output");
+}
+
+/** Whether an execution holds the action now: the reservation the execute call stored, until it expires. */
+const isReserved = (action: Action) => action.status === "pending" && typeof action.results.execution_expires_at === "string" && Date.parse(action.results.execution_expires_at) > Date.now();
+
+/**
+ * `POST /link/:linkId/action/:id/execute` `{ execution_input? }`: a sync
+ * action, by its creator, one execution at a time. A refusal comes before anything is written. The
+ * action is reserved for this execution (another caller gets 409 meanwhile), the worker gets its
+ * identifiers and moves it, and from there the answer is always 200 with the action at the status the
+ * worker left it at; its results are in this response and nowhere else.
+ */
+async function executeAction(worker: Awaited<ReturnType<typeof startPluginProcess>>, linkId: string, actionId: string, body: Record<string, unknown>): Promise<Response> {
+  if (!executeBody(body)) throw servicesError.validation(`body ${ajv.errorsText(executeBody.errors, { dataVar: "" })}`);
+  if (Buffer.byteLength(JSON.stringify(body.execution_input ?? {})) > EXECUTION_INPUT_MAX_BYTES) throw servicesError.validation(`body/execution_input must take at most ${EXECUTION_INPUT_MAX_BYTES} bytes`);
+  const target = linkOf(linkId);
+  if (!actionAccess(target.entity_nrn)) throw servicesError.authorization();
+  const action = actionOf(linkId, actionId);
+  const spec = SPECIFICATIONS.find((candidate) => candidate.id === action.specification_id)!;
+  if (!isSyncSpecification(spec)) throw executeError(409, "ACTION_NOT_SYNC", "Conflict", `action ${actionId} is not synchronous`);
+  if (action.created_by !== USER_ID) throw executeError(403, "NOT_ACTION_CREATOR", "Forbidden", "only the creator of a synchronous action can execute it");
+  if (action.status !== "pending") throw executeError(409, "ACTION_NOT_PENDING", "Conflict", `action ${actionId} is ${action.status}`);
+  if (isReserved(action)) throw executeError(409, "EXECUTION_IN_PROGRESS", "Conflict", `action ${actionId} is being executed`);
+  const started = Date.now();
+  // As service-api: the specification's timeout_ms, or its default when it names none.
+  const timeoutMs = syncTimeoutMs(spec);
+  // The conditional update: this process is single-threaded, so the first caller to get here wins,
+  // and its execution input is the one the worker reads.
+  const reservation = { ...(isObject(body.execution_input) ? { execution_input: body.execution_input } : {}), execution_expires_at: new Date(started + timeoutMs).toISOString() };
+  action.results = reservation;
+  const delivery = {
+    notification: {
+      action: "service:action:execute",
+      id: action.id,
+      type: action.type,
+      entity_nrn: target.entity_nrn,
+      created_by: action.created_by,
+      requested_by: USER_ID,
+      execution_expires_at: reservation.execution_expires_at,
+      specification: { id: spec.id, slug: spec.slug },
+      link: { id: target.id, entity_nrn: target.entity_nrn, specification: { id: LINK_SPECIFICATION_ID, slug: "database-user" } },
+      service: { id: SERVICE_ID, specification: { slug: "postgres-db" } },
+    },
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<"timeout">((resolve) => (timer = setTimeout(() => resolve("timeout"), timeoutMs)));
+  let results: Record<string, unknown>;
+  try {
+    const response = await Promise.race([worker.execute(delivery), timedOut]);
+    if (response === "timeout") results = failedWith("timeout");
+    else if (!response.result?.success) results = failedWith("dispatch_error");
+    else results = resultsOf(parsed((response.result.data as { stdout?: unknown } | undefined)?.stdout), spec);
+  } catch (error) {
+    console.error(`[stand-in] ${spec.slug} ${action.id}: execution not delivered (${error instanceof Error ? error.message : String(error)})`);
+    results = failedWith("dispatch_error");
+  } finally {
+    clearTimeout(timer);
+  }
+  // Never claimed, and still this execution's: free to be executed again at once.
+  if (action.status === "pending" && action.results === reservation) action.results = {};
+  const code = isObject(results.error) ? results.error.code : undefined;
+  console.error(`[stand-in] ${spec.slug} ${action.id}: executed, ${action.status}${code === undefined ? "" : ` (${String(code)})`} in ${Date.now() - started} ms`);
+  return Response.json({ ...action, results });
+}
+
+/** The worker's stdout as the agent's API hands it over: parsed when it is JSON. */
+function parsed(stdout: unknown): unknown {
+  try {
+    return typeof stdout === "string" ? JSON.parse(stdout) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function actionOf(linkId: string, actionId: string): Action {
   const action = actions.get(actionId);
   if (!action || action.link_id !== linkId) throw servicesError.notFound(`action ${actionId}`);
   return action;
 }
 
-/** service-api's `PATCH /link/{id}/action/{id}`: status replaced, results merged, messages appended. */
+/** The PATCH of a sync action whose result is not persisted: the claim, while an execution holds it, and the close, which leaves no result behind. */
+function moveSyncAction(action: Action, { status, results = {} }: Record<string, unknown>): Response {
+  if (status === "in_progress" && isReserved(action)) action.status = status;
+  else if ((status === "success" || status === "failed") && action.status === "in_progress") {
+    if (!closingResults(results)) throw servicesError.validation(`body/results ${ajv.errorsText(closingResults.errors, { dataVar: "" })}`);
+    Object.assign(action, { status, results });
+  } else throw executeError(409, "INVALID_STATUS_TRANSITION", "Conflict", `action ${action.id} is ${action.status} and may not move to ${String(status)} now`);
+  action.updated_at = new Date().toISOString();
+  return Response.json(action);
+}
+/** What a close may store: nothing, or a failure's code. */
+const closingResults = ajv.compile({
+  type: "object",
+  additionalProperties: false,
+  properties: { error: { type: "object", additionalProperties: false, required: ["code"], properties: { code: { type: "string" } } } },
+});
+
+/** service-api's `PATCH /link/{id}/action/{id}` of a durable action: status replaced, results merged, messages appended. */
 function updateAction(action: Action, body: Record<string, unknown>): Response {
+  if (isSyncSpecification(SPECIFICATIONS.find((spec) => spec.id === action.specification_id))) return moveSyncAction(action, body);
   if (body.status !== undefined) action.status = body.status as Action["status"];
   if (isObject(body.results)) action.results = merge(action.results, body.results);
   if (Array.isArray(body.messages)) action.messages.push(...body.messages);
@@ -345,6 +478,7 @@ async function route(worker: Awaited<ReturnType<typeof startPluginProcess>>, req
     return Response.json({ id: Number(match[1]), name: application.name, slug: application.name, status: "active", nrn: applicationNrn(match[1]!) });
   }
   if ((match = is("POST", /^\/link\/([^/]+)\/action$/))) return createAction(worker, decodeURIComponent(match[1]!), await bodyOf(request));
+  if ((match = is("POST", /^\/link\/([^/]+)\/action\/([^/]+)\/execute$/))) return executeAction(worker, decodeURIComponent(match[1]!), decodeURIComponent(match[2]!), await bodyOf(request));
 
   // ---- asked by both ----
   if ((match = is("GET", /^\/link_specification\/([^/]+)\/action_specification$/))) {
