@@ -38,8 +38,9 @@
  * `{ execution_input }` by the creator moves the action `pending → in_progress` and, in the same step,
  * stores `results: { execution_input }`; it delivers the action's identifiers to the worker
  * synchronously (never its parameters nor the execution input), ends the action `success` or
- * `failed`, and answers 200 with the finished action. The worker's answer is only in that response's
- * `results`: the stored ones are `{}`, or `{ error: { code } }` when it failed. UNVERIFIED: the
+ * `failed`, and answers 200 with the finished action. A failure with `error.not_run: true` ran
+ * nothing: the action goes back to `pending` and can be executed again. The worker's answer is only in
+ * that response's `results`: the stored ones are `{}`, or `{ error: { code } }` when it failed. UNVERIFIED: the
  * execute endpoint follows the contract service-api is being given (status codes, body and context
  * fields), not its code. Not modeled: approvals, sync actions whose result is persisted, parameter
  * masking for other readers.
@@ -138,7 +139,7 @@ interface ActionSpecification {
   type: string;
   parallelize: boolean;
   retryable: boolean;
-  /** `execution: "sync"`: run once through `POST …/execute`, within `timeout_ms`. */
+  /** `execution: "sync"`: run through `POST …/execute`, within `timeout_ms`. */
   annotations?: { execution?: string; persist_result?: boolean; timeout_ms?: number };
   parameters: { schema: object };
   results: { schema: object };
@@ -329,9 +330,9 @@ const executeError = (status: number, code: string, error: string, message: stri
 const executeBody = ajv.compile({ type: "object", additionalProperties: false, properties: { execution_input: { type: "object" } } });
 const EXECUTION_INPUT_MAX_BYTES = 4096;
 
-/** How a run ended: the action's status, and the results its caller gets. */
+/** How a run ended: the action's status (`pending`: nothing ran), and the results its caller gets. */
 interface Outcome {
-  status: "success" | "failed";
+  status: "success" | "failed" | "pending";
   results: Record<string, unknown>;
 }
 const failedWith = (code: string): Outcome => ({ status: "failed", results: { error: { code } } });
@@ -346,17 +347,17 @@ function outcomeOf(answer: unknown, spec: ActionSpecification): Outcome {
   if (!isObject(answer)) return failedWith("invalid_output");
   if (isObject(answer.error)) {
     const { error, ...rest } = answer;
-    return typeof answer.error.code === "string" ? { status: "failed", results: validate(rest) ? { error, ...rest } : { error } } : failedWith("invalid_output");
+    return typeof answer.error.code === "string" ? { status: answer.error.not_run === true ? "pending" : "failed", results: validate(rest) ? { error, ...rest } : { error } } : failedWith("invalid_output");
   }
   return validate(answer) ? { status: "success", results: answer } : failedWith("invalid_output");
 }
 
 /**
  * `POST /link/:linkId/action/:id/execute` `{ execution_input? }`, as the contract gives it: a sync
- * action, by its creator, executed once. A refusal comes before anything is written. The action moves
+ * action, by its creator, run at most once. A refusal comes before anything is written. The action moves
  * `pending → in_progress` (the losing caller gets 409) with its `execution_input` stored in the same
  * step, the worker gets the action's identifiers, and from there the answer is always 200 with the
- * finished action; its results are in this response and nowhere else.
+ * finished action, or with it `pending` again when nothing ran; its results are in this response and nowhere else.
  */
 async function executeAction(worker: Awaited<ReturnType<typeof startPluginProcess>>, linkId: string, actionId: string, body: Record<string, unknown>): Promise<Response> {
   if (!executeBody(body)) throw servicesError.validation(`body ${ajv.errorsText(executeBody.errors, { dataVar: "" })}`);
@@ -402,7 +403,7 @@ async function executeAction(worker: Awaited<ReturnType<typeof startPluginProces
     clearTimeout(timer);
   }
   const code = isObject(outcome.results.error) ? outcome.results.error.code : undefined;
-  Object.assign(action, { status: outcome.status, results: code === undefined ? {} : { error: { code } }, updated_at: new Date().toISOString() });
+  Object.assign(action, { status: outcome.status, results: outcome.status === "failed" ? { error: { code } } : {}, updated_at: new Date().toISOString() });
   console.error(`[stand-in] ${spec.slug} ${action.id}: executed, ${action.status}${code === undefined ? "" : ` (${String(code)})`} in ${Date.now() - started.getTime()} ms`);
   return Response.json({ ...action, results: outcome.results });
 }

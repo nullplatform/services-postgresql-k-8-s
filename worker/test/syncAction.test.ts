@@ -169,7 +169,7 @@ describe("an execution the worker answers", () => {
   });
 });
 
-describe("an action is executed once", () => {
+describe("an action is executed again only when nothing of it ran", () => {
   test("the same delivery twice at once in this process: the second is ALREADY_TAKEN, the code alone", async () => {
     const env = setup();
     const [first, second] = await Promise.all([env.handler(env.payload), env.handler(env.payload)]);
@@ -179,12 +179,47 @@ describe("an action is executed once", () => {
   });
 
   test("a delivery repeated after the first ended: the action is no longer in_progress", async () => {
-    for (const [status, results] of [["success", {}], ["failed", { error: { code: "timeout" } }]] as Array<[string, LinkAction["results"]]>) {
+    for (const [status, results] of [["success", {}], ["failed", { error: { code: "timeout" } }], ["pending", {}]] as Array<[string, LinkAction["results"]]>) {
       const env = setup("run-query", { action: { status, results } });
       expect(await env.handler(env.payload)).toEqual({ error: { code: "ACTION_NOT_IN_PROGRESS" } });
       expect(env.ran).toEqual([]);
       expect(env.asked).toEqual([]);
     }
+  });
+
+  test("an execution that got no turn on the database says not_run; the same action, executed again with a new reply key, runs and succeeds", async () => {
+    for (const [slug, data] of [["run-query", ANSWER], ["describe-database", DESCRIPTION]] as Array<[Slug, unknown]>) {
+      let clock = NOW;
+      const options: Options = { fail: new QueryError("nothing ran, try again", 429, "WORKER_BUSY"), now: () => clock };
+      const env = setup(slug, options);
+      const busy = await env.handler(env.payload);
+      expect(busy.error).toEqual({ code: "WORKER_BUSY", not_run: true });
+      expect(env.open(busy)).toEqual({ ok: false, error: { status: 429, code: "WORKER_BUSY", message: "nothing ran, try again" } });
+
+      // An hour later, long past the first execution's time: service-api moved the action again, with the new call's input.
+      clock += 3_600_000;
+      const next = createReplyKey();
+      Object.assign(env.stored, { results: { execution_input: { reply_key: next.replyKey } }, updated_at: new Date(clock - 1000).toISOString() });
+      options.fail = undefined;
+      const answer = await env.handler(env.payload);
+      expect(answer.error).toBeUndefined();
+      expect(env.open(answer, next.privateKey)).toEqual({ ok: true, data });
+      expect(() => env.open(answer)).toThrow();
+      expect(env.patches).toEqual([]);
+    }
+  });
+
+  test("no other failure says not_run, whatever code or words an error brings", async () => {
+    const failures: Array<[string, Options]> = [
+      ...["QUERY_TIMEOUT", "QUERY_CANCELED", "QUERY_FAILED", "DATABASE_UNREACHABLE", "ROLE_CHECK_FAILED", "RESULT_TOO_LARGE"].map((code): [string, Options] => [code, { fail: new QueryError("WORKER_BUSY: nothing ran, try again", 429, code) }]),
+      // An error as the driver raises it: its own code never reaches the answer.
+      ["WORKER", { fail: Object.assign(new Error("nothing ran, try again"), { code: "WORKER_BUSY", not_run: true }) }],
+      ["EXECUTION_EXPIRED", { action: { updated_at: ago(SYNC.timeout_ms) } }],
+      ["EXECUTION_EXPIRED", { action: { updated_at: ago(3_600_000) } }],
+      ["LINK_ACCESS_DENIED", { granted: false }],
+      ["LINK_NOT_READY", { link: { ...LINK, status: "deleting" } }],
+    ];
+    for (const [code, options] of failures) expect((await answered("run-query", options)).error).toEqual({ code });
   });
 });
 
@@ -447,7 +482,7 @@ describe("the execution's time: service-api waits timeout_ms for the answer, and
     expect(inTime.timeLeft).toEqual([1]);
   });
 
-  test("a read that gets no turn on the database while its execution's time lasts answers WORKER_BUSY in time, and never reaches the database", async () => {
+  test("a read that gets no turn on the database while its execution's time lasts answers WORKER_BUSY, not run, in time, and never reaches the database", async () => {
     const holder = await standIn("hold");
     const target = await standIn("drop");
     // One turn, taken by a request to a database that does not answer. The worker's own wait for a turn (8 s) is longer than the execution's 3 s.
@@ -456,11 +491,10 @@ describe("the execution's time: service-api waits timeout_ms for the answer, and
     // The turn comes back after the execution's time is up, as it would from a long request.
     const late = setTimeout(holder.release, 3500);
     try {
-      const env = setup("run-query", { specs: withTimeout(3000), action: { updated_at: new Date().toISOString() }, database, connection: { ...CONNECTION, ...target.address }, now: Date.now });
       const started = Date.now();
-      const answer = await env.handler(env.payload);
+      const answers = await Promise.all((["run-query", "describe-database"] as const).map((slug) => answered(slug, { specs: withTimeout(3000), action: { updated_at: new Date().toISOString() }, database, connection: { ...CONNECTION, ...target.address }, now: Date.now })));
       // service-api waits 3 s; the answer leaves with time to travel back.
-      expect({ code: answer.error?.code, inTime: Date.now() - started < 2000, reached: target.reached() }).toEqual({ code: "WORKER_BUSY", inTime: true, reached: 0 });
+      expect({ errors: answers.map((answer) => answer.error), inTime: Date.now() - started < 2000, reached: target.reached() }).toEqual({ errors: Array(2).fill({ code: "WORKER_BUSY", not_run: true }), inTime: true, reached: 0 });
     } finally {
       clearTimeout(late);
       holder.release();
@@ -478,7 +512,7 @@ describe("the execution's time: service-api waits timeout_ms for the answer, and
       const env = setup("run-query", { specs: withTimeout(3000), action: { updated_at: new Date().toISOString() }, database, connection: { ...CONNECTION, ...target.address }, now: Date.now });
       const started = Date.now();
       const answer = await env.handler(env.payload);
-      expect({ code: answer.error?.code, inTime: Date.now() - started < 2000, reached: target.reached() }).toEqual({ code: "QUERY_TIMEOUT", inTime: true, reached: 1 });
+      expect({ error: answer.error, inTime: Date.now() - started < 2000, reached: target.reached() }).toEqual({ error: { code: "QUERY_TIMEOUT" }, inTime: true, reached: 1 });
     } finally {
       await target.close();
     }

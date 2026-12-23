@@ -7,7 +7,7 @@ link, and runs the postgres-db bash entrypoint for every other command, as worke
 operation is a link action** of that link (a custom action of the link specification, `database-user` of `postgres-db`):
 the plugin creates it, service-api notifies the agent, the agent hands it to this worker, and the worker reports on the
 action itself. No catalog specification, entity or execution is involved. The link action flow and the sealed results
-are the same as the S3 browser worker's. The two reads are synchronous link actions: executed once by the plugin and
+are the same as the S3 browser worker's. The two reads are synchronous link actions: executed by the plugin and
 answered in that call, their result never stored (see [below](#the-reads-are-synchronous-srcsyncactionts)).
 
 It answers four routes, tried in order:
@@ -113,9 +113,9 @@ it on the notification that follows the approval (`pending`).
 
 `describe-database` and `run-query` declare
 `"annotations": { "execution": "sync", "persist_result": false, "timeout_ms": 20000 }`. Their parameters hold no
-`reply_key`. A sync action is executed once and answered in that call; with `persist_result: false` its result is never
-stored. service-api notifies nobody when one reaches `pending` (at once, or after its approval). Its creator executes
-it, from any tab and at any later time, with a key pair made for that one call:
+`reply_key`. A sync action is executed and answered in one call, and runs at most once; with `persist_result: false` its
+result is never stored. service-api notifies nobody when one reaches `pending` (at once, or after its approval). Its
+creator executes it, from any tab and at any later time, with a key pair made for that one call:
 
 ```
 plugin ── POST /link/{id}/action { specification_id, parameters } ──▶ service-api: pending | pending_create (approval)
@@ -124,8 +124,8 @@ plugin ── POST /link/{id}/action/{actionId}/execute { execution_input: { rep
 service-api ── notification (source service), sync, one responder, response not stored ──▶ agent ──▶ this worker
 worker ── GET the action, the link and its action specifications; GET /authz ──▶ service-api
 worker ── resolveConnection(link) ──▶ PostgreSQL (READ ONLY, as below)
-worker ── stdout { sealed } | { error: { code }, sealed? } ──▶ agent ──▶ service-api: success | failed
-service-api ── 200, the finished action with that answer as its results ──▶ plugin
+worker ── stdout { sealed } | { error: { code, not_run? }, sealed? } ──▶ agent ──▶ service-api: success | failed | pending (not_run)
+service-api ── 200, the action with that answer as its results ──▶ plugin
 ```
 
 `reply_key` is an X25519 public key in base64url without padding (`^[A-Za-z0-9_-]{43}$`). service-api never reads inside
@@ -136,6 +136,11 @@ A top-level `error` object in the answer makes it a failure; anything else is th
 strictly against the specification's `results.schema`. The reads' schema requires `sealed` (`v`, `epk`, `iv`, `ct`) and
 refuses any other key at both levels, so an answer that was not sealed is refused (`invalid_output`). The answer is text
 on the worker's stdout: for the SDK and the agent, one with `error` is still a command that succeeded.
+
+`error.not_run: true` says that nothing ran. Only `WORKER_BUSY` carries it: the read got no turn on the database, so no
+connection was opened. service-api then moves the action back to `pending` with `results: {}`, and its creator can
+execute it again, with a new key pair and no new approval. The worker keeps nothing of an execution it answered, so it
+verifies and runs the next one like the first. Any other code of the worker's ends the action.
 
 The delivery carries identifiers only (`id`, `link.id`, `specification.slug`, `created_by`, `requested_by`, the
 specification ids and slugs), never the parameters nor the execution input. Per delivery, failing closed:
@@ -313,7 +318,7 @@ extension.
 | `ROLE_NOT_SUPPORTED` | `results.error.code` | the link's database role is a superuser (a link with admin access): see [Read-only](#read-only-what-enforces-it-and-what-it-does-not-cover) |
 | `ROLE_CHECK_FAILED` | `results.error.code` | the link's database role could not be checked, so nothing ran |
 | `RESULT_TOO_LARGE` | `results.error.code` | the sealed plaintext would pass 512 KiB, or one row passed `SQL_BROWSER_ROW_MAX_BYTES` (4 MiB) as the database sent it (for `run-statement`, the statement was rolled back) |
-| `WORKER_BUSY` | `results.error.code` | the worker was already running `SQL_BROWSER_MAX_CONCURRENT_REQUESTS` requests and none ended within the deadline; nothing ran |
+| `WORKER_BUSY` | `results.error.code` | the worker was already running `SQL_BROWSER_MAX_CONCURRENT_REQUESTS` requests and none ended within the deadline; nothing ran (a sync read's answer says so with `not_run: true`) |
 | `REPORT_FAILED` | `results.error.code` | service-api refused the final report, or the action could not be read back before it |
 | `WORKER`, `PLATFORM`, connection resolver codes | `results.error.code` | anything else after the claim |
 
@@ -450,7 +455,7 @@ bun run build && SQL_BROWSER_DEV_WORKER=./dist/worker bun dev/run.ts run-query "
 Serve the query explorer plugin's real backend, with no organization ([`dev/serve.ts`](dev/serve.ts)): a stand-in for
 service-api that stays up. It answers the plugin (a service's links, their applications, the link specification's action
 specifications, `POST` and `GET` of link actions, and `POST …/execute` `{ execution_input }` for a sync read, which
-answers the finished action and keeps none of its result) and, for each durable action created or
+answers the action, `pending` again when nothing ran, and keeps none of its result) and, for each durable action created or
 sync one executed, hands it to this worker, started once as the agent starts it (gRPC); it answers the worker's
 own calls (token, action GET and PATCH, link, action specifications, authz). Parameters are validated against the service's action specifications, a non-active link is refused as
 service-api refuses it (`Only active links can execute custom actions`), and a `run-statement` waits for the last one

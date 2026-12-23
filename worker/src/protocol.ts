@@ -9,7 +9,7 @@
  * (postgres-db/specs/links/database-user/actions/*.json.tpl).
  *
  * A specification that declares `"annotations": { "execution": "sync", "persist_result": false, … }` is
- * run once through `POST /link/{id}/action/{id}/execute` and answered in that call (syncAction.ts). Its
+ * run through `POST /link/{id}/action/{id}/execute` and answered in that call (syncAction.ts). Its
  * parameters are the same without `reply_key`: the key comes with the execute call, as its
  * `execution_input`.
  */

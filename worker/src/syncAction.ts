@@ -18,9 +18,12 @@
  *   `{ "sealed": {v,epk,iv,ct} }`  or  `{ "error": { "code": "QUERY_FAILED" }, "sealed"?: {...} }`
  *
  * A top-level `error` is what makes it a failure. `code` is always `^[A-Z][A-Z0-9_]{0,63}$`; the rows,
- * the schema and the database's words are only inside `sealed`. The delivery only says WHICH action to
- * answer and who asked; the parameters and the reply key are the action's own. Per delivery, failing
- * closed:
+ * the schema and the database's words are only inside `sealed`. WORKER_BUSY, and no other code, comes
+ * with `not_run: true`: the read got no turn on the database, so nothing ran, and service-api moves
+ * the action back to `pending`, for its creator to execute again with a new key.
+ *
+ * The delivery only says WHICH action to answer and who asked; the parameters and the reply key are
+ * the action's own. Per delivery, failing closed:
  *
  *   1. the action id is taken in this process before the first await.
  *   2. verify, from service-api (`GET /link/{id}/action/{id}`, never cached): the action is this
@@ -45,7 +48,7 @@
 import type { ResolveConnection } from "./connection";
 import { logText } from "./logText";
 import type { Platform, Specification } from "./platform";
-import type { Database, QueryResult } from "./postgres";
+import { type Database, QueryError, type QueryResult } from "./postgres";
 import { CommandError, type QueryParameters, READ_ACTIONS, isSyncReadSpecification, parseSyncReadParameters, syncTimeoutMs } from "./protocol";
 import { ID, type Verified, checkPermission, describeError, fitRows, isReadSlug, record, runOnDatabase, scrub } from "./readAction";
 import { SEALED_MAX_BYTES, type Sealed, type SealedPayload, checkReplyKey, seal } from "./seal";
@@ -70,8 +73,11 @@ export function isSyncPayload(payload: Record<string, unknown>): boolean {
   return payload.action === EXECUTE_ACTION;
 }
 
-/** What the worker answers an execution with, on stdout: the only place the answer ever is. `error` makes it a failure. */
-export type SyncAnswer = { sealed: Sealed; error?: undefined } | { error: { code: string }; sealed?: Sealed };
+/**
+ * What the worker answers an execution with, on stdout: the only place the answer ever is. `error`
+ * makes it a failure; `not_run`, one that certainly ran nothing, so the action can be executed again.
+ */
+export type SyncAnswer = { sealed: Sealed; error?: undefined } | { error: { code: string; not_run?: true }; sealed?: Sealed };
 
 export type SyncActionHandler = (payload: Record<string, unknown>) => Promise<SyncAnswer>;
 
@@ -118,9 +124,17 @@ function deliveryOf(payload: Record<string, unknown>): Delivery | undefined {
 /** A code in the wire form; every code this worker raises already is one. */
 const wireCode = (code: string): string => (WIRE_CODE.test(code) ? code : "WORKER");
 
+/**
+ * Whether the read certainly never ran: it got no turn on the database. postgres.ts raises WORKER_BUSY
+ * only before the connection opens, a read takes a single turn, and what a database reports never
+ * becomes a QueryError with that code.
+ */
+const neverRan = (error: unknown): boolean => error instanceof QueryError && error.code === "WORKER_BUSY";
+
 export function createSyncActionHandler({ platform, database, resolveConnection, log = (text: string) => console.error(text), sealMaxBytes = SEALED_MAX_BYTES, now = Date.now }: SyncActionOptions): SyncActionHandler {
   // In this process, an action id is taken before the first await: a second delivery of the same
-  // action while the first runs is refused. service-api executes an action once.
+  // action while the first runs is refused. Released with the answer: an action whose read never ran
+  // is executed again.
   const running = new Set<string>();
 
   /** The action and the link as service-api has them; see (2) above. */
@@ -161,13 +175,13 @@ export function createSyncActionHandler({ platform, database, resolveConnection,
   /** A failure: its code, and its details sealed once the action, and so its key, is verified. */
   function failure(error: unknown, actionId: string, replyKey?: string): SyncAnswer {
     const details: SealedPayload = { ok: false, error: describeError(error) };
-    const code = wireCode(details.error.code);
-    if (!replyKey) return { error: { code } };
+    const clear = { code: wireCode(details.error.code), ...(neverRan(error) ? { not_run: true as const } : {}) };
+    if (!replyKey) return { error: clear };
     try {
-      return { error: { code }, sealed: seal(replyKey, actionId, details, { maxBytes: sealMaxBytes }) };
+      return { error: clear, sealed: seal(replyKey, actionId, details, { maxBytes: sealMaxBytes }) };
     } catch {
       // The details do not fit (a very long message): the code alone still tells the requester.
-      return { error: { code } };
+      return { error: clear };
     }
   }
 
