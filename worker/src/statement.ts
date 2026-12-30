@@ -21,7 +21,7 @@
 import { randomUUID } from "node:crypto";
 import { classify } from "./classify";
 import type { ResolveConnection } from "./connection";
-import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError, REPORT_RETRY_MS } from "./platform";
+import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError, REPORT_RETRY_MS, actionSpecificationOf } from "./platform";
 import { type Database, QueryError, redact } from "./postgres";
 import { logText } from "./logText";
 import { CommandError, SQL_MAX, isSyncSpecification } from "./protocol";
@@ -79,7 +79,7 @@ async function verify(platform: Platform, linkId: string, actionId: string): Pro
   if (action.status !== "pending") throw new CommandError(`action ${actionId} is ${action.status ?? "unknown"}, not pending`, 409, "ACTION_NOT_PENDING");
   const link = await platform.getLink(linkId, { secrets: false });
   if (!link.specification_id) throw new CommandError(`link ${linkId} names no specification`, 409, "LINK_NOT_READY");
-  const specification = (await platform.listLinkActionSpecifications(link.specification_id)).find((spec) => spec.id === action.specification_id);
+  const specification = await actionSpecificationOf(platform, link.specification_id, action.specification_id, (spec) => spec.slug === STATEMENT_ACTION && !isSyncSpecification(spec));
   if (specification?.slug !== STATEMENT_ACTION) throw new CommandError(`action ${actionId} is not the link's ${STATEMENT_ACTION} action`, 403, "NOT_A_STATEMENT_ACTION");
   // A specification declared sync is never run from a notification: the delivery is left alone.
   if (isSyncSpecification(specification)) throw new CommandError(`action ${actionId} is synchronous: it runs only through its execute call`, 409, "ACTION_IS_SYNC");

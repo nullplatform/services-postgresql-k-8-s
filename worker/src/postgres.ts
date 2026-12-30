@@ -95,8 +95,10 @@ export interface RequestOptions {
    * How long the caller can still use the answer, in milliseconds from the call, waiting for a turn
    * included: a sync read's execution has a time service-api waits for it (syncAction.ts).
    * A request still waiting for its turn when it runs out is WORKER_BUSY; one that gets its turn
-   * with nothing left gives it back without connecting; both ran nothing. One still running then is
-   * dropped as QUERY_TIMEOUT. Without it, only the worker's own `deadlineMs` holds.
+   * with less than MIN_TIME_LEFT_MS gives it back without connecting; both ran nothing. One still
+   * running then is dropped as QUERY_TIMEOUT, and so ends one with less than that once connected, its
+   * statement not sent. No statement may run on the server for longer than what is left once
+   * connected. Without it, only the worker's own `deadlineMs` holds.
    */
   timeLeftMs?: number;
   /**
@@ -140,6 +142,8 @@ export function redact(message: string, secrets: Array<string | undefined>): str
 
 export const DEFAULT_STATEMENT_TIMEOUT_MS = 10_000;
 export const DEFAULT_CONNECT_TIMEOUT_MS = 3000;
+/** A request with less time left than this is not started: it would be stopped before it could answer. */
+export const MIN_TIME_LEFT_MS = 100;
 /** 512 KiB of JSON rows: an answer is kept on the link action as one sealed result (seal.ts SEALED_MAX_BYTES). */
 export const DEFAULT_RESULT_MAX_BYTES = 524_288;
 /**
@@ -160,7 +164,7 @@ export const DESCRIBE_MAX_TABLES = 200;
 export const DESCRIBE_MAX_COLUMNS = 3000;
 
 interface Options {
-  /** `statement_timeout` of every request's transaction, in milliseconds. */
+  /** `statement_timeout` of every request's transaction, in milliseconds; less when the request's time left is less. */
   statementTimeoutMs?: number;
   /** How long opening the connection may take. */
   connectTimeoutMs?: number;
@@ -325,8 +329,8 @@ export function createPostgres({
   positiveInteger(fetchRows, "fetchRows");
   positiveInteger(deadlineMs, "deadlineMs");
   // standard_conforming_strings: classify.ts reads `'a\'` as a whole string; with it off, the server would not.
-  const opening = (mode: TransactionMode) =>
-    `BEGIN TRANSACTION ${mode === "write" ? "READ WRITE" : "READ ONLY"}; SET LOCAL statement_timeout = ${statementTimeoutMs}; SET LOCAL bytea_output = 'hex'; SET LOCAL standard_conforming_strings = on`;
+  const opening = (mode: TransactionMode, timeoutMs: number) =>
+    `BEGIN TRANSACTION ${mode === "write" ? "READ WRITE" : "READ ONLY"}; SET LOCAL statement_timeout = ${timeoutMs}; SET LOCAL bytea_output = 'hex'; SET LOCAL standard_conforming_strings = on`;
 
   // The turns on the database: `free` requests may still start; the others wait in order of arrival.
   let free = maxConcurrent;
@@ -373,18 +377,18 @@ export function createPostgres({
     const called = now();
     await turn(timeLeftMs === undefined ? deadlineMs : Math.min(deadlineMs, timeLeftMs));
     // With the turn in hand and before the connection opens: a turn that came once the caller had
-    // no time left runs nothing, and one that came in time runs no longer than what is left.
+    // too little time left runs nothing, and one that came in time runs no longer than what is left.
     const leftNow = () => (timeLeftMs === undefined ? deadlineMs : Math.min(deadlineMs, timeLeftMs - (now() - called)));
     let left = leftNow();
-    if (left <= 0) {
+    if (left < MIN_TIME_LEFT_MS) {
       leave();
-      throw new QueryError(`a turn on the database came only after the ${timeLeftMs} ms this request had: nothing ran, try again`, 429, "WORKER_BUSY");
+      throw new QueryError(`a turn on the database came with too little left of the ${timeLeftMs} ms this request had: nothing ran, try again`, 429, "WORKER_BUSY");
     }
     if (onTurn) {
       try {
         await onTurn(left);
         left = leftNow();
-        if (left <= 0) throw new QueryError(`the ${timeLeftMs} ms this request had ran out before the database was asked`, 408, "QUERY_TIMEOUT");
+        if (left < MIN_TIME_LEFT_MS) throw new QueryError(`the ${timeLeftMs} ms this request had ran out before the database was asked`, 408, "QUERY_TIMEOUT");
       } catch (error) {
         leave();
         throw error;
@@ -446,9 +450,14 @@ export function createPostgres({
         throw new QueryError(reason ? `could not connect to the database: ${reason}` : "could not connect to the database", 424, "DATABASE_UNREACHABLE");
       }
       const began = now();
+      // Closing the connection does not stop a statement on the server, so its own timeout must not outlast the
+      // request. Counted here, once connected; at least MIN_TIME_LEFT_MS, since 0 would be no timeout at all.
+      const remaining = Math.floor(leftNow());
+      const timeoutMs = Math.min(statementTimeoutMs, remaining);
       let committed = false;
       try {
-        await client.query(opening(mode));
+        if (remaining < MIN_TIME_LEFT_MS) throw new QueryError(`the ${timeLeftMs} ms this request had ran out while connecting: the statement was not run`, 408, "QUERY_TIMEOUT");
+        await client.query(opening(mode, timeoutMs));
         if (!allowSuperuser) await checkRole(client);
         const result = await work(client, abandon);
         if (mode === "write") {
@@ -457,7 +466,7 @@ export function createPostgres({
         }
         return result;
       } catch (error) {
-        const failure = statementError(error, statementTimeoutMs, now() - began);
+        const failure = statementError(error, timeoutMs, now() - began);
         // A connection the worker dropped itself (abandon) was not lost: the request already ended with its own error.
         if (failure.code === "DATABASE_UNREACHABLE" && !(error instanceof QueryError) && !dropped) warn(`[sql-browser] the connection to ${connection.host}:${connection.port}/${connection.database} was lost: ${messageOf(error)}`);
         throw failure;

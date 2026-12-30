@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { DatabaseConnection } from "../src/connection";
-import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError } from "../src/platform";
+import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError, type Specification } from "../src/platform";
 import { type Database, type DatabaseDescription, QueryError, type QueryResult, type TransactionMode } from "../src/postgres";
 import { LINK_PERMISSION, createReadActionHandler, fitRows, isReadActionPayload } from "../src/readAction";
 import { type Sealed, type SealedPayload, createReplyKey, openSealed } from "../src/seal";
@@ -34,6 +34,9 @@ function merge(into: Record<string, unknown>, from: Record<string, unknown>): Re
 
 interface Options {
   link?: Link;
+  /** The link's action specifications as the worker cached them, and as they are now. */
+  specs?: Specification[];
+  freshSpecs?: Specification[];
   /** Whether the creator holds the read permission, or the check fails. */
   granted?: boolean | Error;
   /** What the database answers or throws. */
@@ -52,11 +55,15 @@ function setup(action: Partial<LinkAction> & { parameters?: Record<string, unkno
   const stored: LinkAction = { id: "act-1", status: "pending", specification_id: "as-query", created_by: "user-7", parameters, results: {}, ...action };
   const reports: LinkActionReport[] = [];
   const asked: Array<{ user: string; permission: string; nrn: string }> = [];
-  const { link = LINK, granted = true } = options;
+  const lists: string[] = [];
+  const { link = LINK, granted = true, specs = SPECS, freshSpecs = specs } = options;
   const platform = {
     getLinkAction: async () => structuredClone(stored),
     getLink: async () => link,
-    listLinkActionSpecifications: async () => SPECS,
+    listLinkActionSpecifications: async (_id: string, list?: { fresh?: boolean }) => {
+      lists.push(list?.fresh ? "fresh" : "cached");
+      return list?.fresh ? freshSpecs : specs;
+    },
     isActionGranted: async (user: string, permission: string, nrn: string) => {
       asked.push({ user, permission, nrn });
       if (granted instanceof Error) throw granted;
@@ -90,7 +97,7 @@ function setup(action: Partial<LinkAction> & { parameters?: Record<string, unkno
   const open = (): SealedPayload => openSealed(stored.results!.sealed as Sealed, client.privateKey, "act-1");
   /** Everything a viewer of the action or the worker's log reads in clear. */
   const clear = () => JSON.stringify({ results: { ...stored.results, sealed: undefined }, messages: reports.flatMap((report) => report.messages ?? []), logged });
-  return { handler, payload, stored, reports, asked, ran, logged, open, clear, client };
+  return { handler, payload, stored, reports, asked, lists, ran, logged, open, clear, client };
 }
 
 describe("read actions: matching", () => {
@@ -151,6 +158,34 @@ describe("read actions: a run", () => {
     expect(reports[0]!.status).toBe("in_progress");
     expect(Object.keys(reports[0]!.results!)).toEqual(["claim"]);
     expect(reports[0]!.results!.claim).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  });
+});
+
+describe("read actions: a specification created or changed after its list was cached", () => {
+  const sync = SPECS.map((spec) => ({ ...spec, annotations: { execution: "sync", persist_result: false } }));
+
+  test("no longer sync, or not in the cached list: the list is read again, once, and the read runs", async () => {
+    for (const [slug, id] of Object.entries(SPEC_OF)) {
+      for (const specs of [sync, SPECS.filter((spec) => spec.id !== id)]) {
+        const { handler, payload, lists, ran, stored } = setup({ specification_id: id }, { specs, freshSpecs: SPECS });
+        expect(await handler({ ...payload, specification: { id, slug } })).toMatchObject({ status: "success" });
+        expect([lists, ran.length, stored.status]).toEqual([["cached", "fresh"], 1, "success"]);
+      }
+    }
+  });
+
+  test("still sync, or in neither list: refused after the second read, and left as it is", async () => {
+    for (const [specs, code] of [[sync, "ACTION_IS_SYNC"], [[], "NOT_A_READ_ACTION"]] as const) {
+      const { handler, payload, lists, ran, reports } = setup({}, { specs: [...specs] });
+      expect(await handler(payload)).toMatchObject({ status: "ignored", code });
+      expect([lists, ran, reports]).toEqual([["cached", "fresh"], [], []]);
+    }
+  });
+
+  test("a cached copy the read can use is not read again", async () => {
+    const { handler, payload, lists } = setup();
+    expect(await handler(payload)).toMatchObject({ status: "success" });
+    expect(lists).toEqual(["cached"]);
   });
 });
 
