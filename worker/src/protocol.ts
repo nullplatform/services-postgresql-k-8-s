@@ -12,10 +12,21 @@
  * run through `POST /link/{id}/action/{id}/execute` and answered in that call (syncAction.ts). Its
  * parameters are the same without `reply_key`: the key comes with the execute call, as its
  * `execution_input`.
+ *
+ * `describe-health` is the health check of the same database (health.ts). It is synchronous only: the
+ * other two may also be durable actions, this one never is.
  */
+import { HEALTH_SCOPES, type HealthScope } from "./health";
+
 /** The read actions of the link: one per operation of the explorer that reads. */
 export const READ_ACTIONS = ["describe-database", "run-query"] as const;
 export type ReadActionSlug = (typeof READ_ACTIONS)[number];
+
+/** The health check's action. */
+export const HEALTH_ACTION = "describe-health";
+/** What the execute route answers: the reads, and the health check, which has no durable form. */
+export const SYNC_READ_ACTIONS = [...READ_ACTIONS, HEALTH_ACTION] as const;
+export type SyncReadActionSlug = (typeof SYNC_READ_ACTIONS)[number];
 
 /** A reply key: an X25519 public key (32 bytes) in base64url without padding (seal.ts). */
 export const REPLY_KEY = /^[A-Za-z0-9_-]{43}$/;
@@ -41,9 +52,10 @@ export const READ_PARAMETERS: Record<ReadActionSlug, string[]> = {
 };
 
 /** The parameters each sync read declares: no `reply_key`, which comes with the execute call (syncAction.ts). */
-export const SYNC_READ_PARAMETERS: Record<ReadActionSlug, string[]> = {
+export const SYNC_READ_PARAMETERS: Record<SyncReadActionSlug, string[]> = {
   "describe-database": [],
   "run-query": ["sql", "limit"],
+  "describe-health": ["scope"],
 };
 
 /** What a read runs with: the statement and the row limit of run-query, nothing for describe-database. */
@@ -52,6 +64,12 @@ export interface QueryParameters {
   sql?: string;
   /** run-query only: how many rows the answer holds at most. */
   limit?: number;
+}
+
+/** What a sync read runs with. */
+export interface SyncReadParameters extends QueryParameters {
+  /** describe-health only: everything, or only who blocks whom. */
+  scope?: HealthScope;
 }
 
 /** A durable read action's parameters, as service-api stored them and the worker accepts them. */
@@ -101,8 +119,12 @@ export function parseReadParameters(slug: ReadActionSlug, raw: unknown): ReadPar
  * The parameters of a sync read action, checked as its specification declares them. They
  * hold no reply key: one is refused like any other field the specification does not declare.
  */
-export function parseSyncReadParameters(slug: ReadActionSlug, raw: unknown): QueryParameters {
-  return queryParameters(slug, declaredFields(raw, SYNC_READ_PARAMETERS[slug]));
+export function parseSyncReadParameters(slug: SyncReadActionSlug, raw: unknown): SyncReadParameters {
+  const parameters = declaredFields(raw, SYNC_READ_PARAMETERS[slug]);
+  if (slug !== HEALTH_ACTION) return queryParameters(slug, parameters);
+  const scope = HEALTH_SCOPES.find((known) => known === parameters.scope);
+  if (!scope) throw new CommandError(`scope is required (${HEALTH_SCOPES.join(" or ")})`, 400);
+  return { scope };
 }
 
 /** The most `timeout_ms` service-api accepts on a sync specification: the limit of one synchronous call. */

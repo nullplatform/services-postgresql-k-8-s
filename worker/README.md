@@ -10,27 +10,31 @@ action itself. No catalog specification, entity or execution is involved. The li
 are the same as the S3 browser worker's. The two reads are synchronous link actions: executed by the plugin and
 answered in that call, their result never stored (see [below](#the-reads-are-synchronous-srcsyncactionts)).
 
-It answers four routes, tried in order:
+The same link also has a **health check**, the action `describe-health`: who blocks whom, the tables, the indexes and their
+counters. It is synchronous only, with its own permission, connection and limits (see [The health check](#the-health-check-srchealthts)).
+
+It answers five routes, tried in order:
 
 | Route ([`src/plugin.ts`](src/plugin.ts)) | Takes | Does |
 |---|---|---|
-| `sync-action` ([`src/syncAction.ts`](src/syncAction.ts)) | every `action: "service:action:execute"` delivery: a sync `describe-database` or `run-query` | reads the database READ ONLY and answers on stdout, **sealed** to the reply key the execute call stored on the action; claims the action and ends it, with no result |
+| `sync-action` ([`src/syncAction.ts`](src/syncAction.ts)) | every `action: "service:action:execute"` delivery: a sync `describe-database` or `run-query`, or a `describe-health` | reads the database READ ONLY and answers on stdout, **sealed** to the reply key the execute call stored on the action; claims the action and ends it, with no result |
+| `health` | any other notification whose `specification.slug` is `describe-health` | nothing: `ignored` (`ACTION_IS_SYNC`), without a request |
 | `read-action` ([`src/readAction.ts`](src/readAction.ts)) | a link action whose `specification.slug` is `describe-database` or `run-query` | reads the database READ ONLY and stores the answer on the action, **sealed** to the requester; leaves a sync one alone |
 | `run-statement` ([`src/statement.ts`](src/statement.ts)) | a link action whose `specification.slug` is `run-statement` | runs one write, committed, and stores what it did (never rows) |
 | `execute` ([`src/bridge.ts`](src/bridge.ts)) | everything else: the postgres-db service and link actions, any other command | on the service's pin, the **postgres-db bash entrypoint**, run exactly as worker-bridge v2.0.7 runs it ([The bash route](#the-bash-route)); on the query explorer's pin, nothing: `ignored` (`SQL_BROWSER_ONLY`) |
 
-The first matches by its action alone and the next two by `specification.slug` alone, and they run only on a worker
-with a connection resolver (`SQL_BROWSER_RESOLVER`, see [Two pins of one image](#two-pins-of-one-image)); a worker
-without one answers the next two `ignored` (`SQL_BROWSER_NOT_CONFIGURED`) and an execution `{ error: { code:
-"SQL_BROWSER_NOT_CONFIGURED" } }`, without a single request. One of the next two without a string `id` or a `link.id` is
-answered `ignored` by its route without a request. None of the three ever reaches bash, and a worker with a resolver
+The first matches by its action alone and the next three by `specification.slug` alone. The reads, the health check and
+`run-statement` run only on a worker with a connection resolver (`SQL_BROWSER_RESOLVER`, see [Two pins of one image](#two-pins-of-one-image)); a worker
+without one answers the last two of those `ignored` (`SQL_BROWSER_NOT_CONFIGURED`) and an execution `{ error: { code:
+"SQL_BROWSER_NOT_CONFIGURED" } }`, without a single request. One of those two without a string `id` or a `link.id` is
+answered `ignored` by its route without a request. None of the four ever reaches bash, and a worker with a resolver
 runs no bash at all. What the two durable routes hand the agent (their stdout) is a summary: `{ action_id, status:
 success | failed | ignored, code?, message }`, never the statement, the rows or the database's words. The sync
 route's stdout is its sealed answer (see [below](#the-reads-are-synchronous-srcsyncactionts)).
 
 ```
 src/index.ts       environment → resolver (or none) → createWorker → main (describe, exec or gRPC serve)
-src/plugin.ts      definePlugin: the four routes; keeps the delivered document for the bash route
+src/plugin.ts      definePlugin: the five routes; keeps the delivered document for the bash route
 src/syncAction.ts  the reads as sync actions: verified against service-api, answered on stdout, sealed
 src/bridge.ts      the bash entrypoint: worker-bridge's command line, environment and answer
 src/readAction.ts  describe-database and run-query: verify, claim, authz, run, seal, report
@@ -41,9 +45,14 @@ src/classify.ts    what a statement does (read, write, destructive), for both ro
 src/platform.ts    nullplatform: the link action (GET, PATCH), the link, its action specifications, authz
 src/connection.ts  THE SEAM: resolveConnection(link) → { host, port, database, user, password, ssl }
 src/postgres.ts    PostgreSQL: the read-only transaction, the row and size caps, the errors
+src/health.ts      describe-health: the queries, the sections, the answer
+src/healthDatabase.ts   its connection: the limits, the cancel, one check at a time per database
+src/healthSettings.ts   its settings, each with a maximum
+src/maskQuery.ts   a session's query without its values
 src/cells.ts       what a value becomes in JSON, and type names
 test/fixtures/     a stand-in bash entrypoint for the bash route's tests
-dev/               the local database (setup.sh, seed.sql), a local runner (run.ts) and a local platform (serve.ts)
+dev/               the local database (setup.sh, seed.sql), a local runner (run.ts), a local platform (serve.ts)
+                   and the health check on each PostgreSQL version (test-health.sh)
 ```
 
 ## The bash route
@@ -83,10 +92,10 @@ runs both pins it twice, as two workers with their own settings:
 | Pin | Settings | Runs |
 |---|---|---|
 | the service's (provisioner) | no `SQL_BROWSER_*` setting | the postgres-db service and link actions, through bash. The query explorer's three actions are left alone (`ignored`, `SQL_BROWSER_NOT_CONFIGURED`): no request, no bash |
-| the query explorer's | `SQL_BROWSER_RESOLVER=postgres-db`, and an API key that can read link secrets | the three link actions, and nothing else: any other command its channel delivers is left alone (`ignored`, `SQL_BROWSER_ONLY`): no request, no bash |
+| the query explorer's | `SQL_BROWSER_RESOLVER=postgres-db`, and an API key that can read link secrets | the three link actions and `describe-health`, and nothing else: any other command its channel delivers is left alone (`ignored`, `SQL_BROWSER_ONLY`): no request, no bash |
 
 Each pin gets its commands from its own agent channel: the query explorer's filters `specification.slug` in
-`describe-database`, `run-query` and `run-statement`, and the service's excludes them (see
+`describe-database`, `run-query`, `run-statement` and `describe-health`, and the service's excludes them (see
 [Attaching it to nullplatform](#attaching-it-to-nullplatform)). One of the three that reaches the service's pin is
 left alone there, and any other command that reaches the query explorer's pin is left alone there: each pin runs only
 its own commands, whatever its channel delivers. The query explorer's pin never runs the entrypoint, so it needs none
@@ -300,6 +309,77 @@ later row, is rolled back whole, and its error says nothing was applied. A rollb
 did outside its transaction, such as advancing a sequence (`nextval`) or writing to another database through an
 extension.
 
+## The health check (`src/health.ts`)
+
+`describe-health` — `{ scope: full | locks }`. A synchronous action, verified, claimed, sealed and closed as the reads are;
+it has no durable form. `locks` answers only who waits for whom; `full` adds the rest. The answer:
+
+| Section | What it holds | At most |
+|---|---|---|
+| `locks` | the sessions that wait, on what and behind which ones (`pg_blocking_pids`); those sessions; every table and row lock (`all`, null when that list could not be read) | 50 waiting, 150 sessions, 200 locks |
+| `server` | version, replica or not, since when the counters count, connections, autovacuum, pg_stat_statements | |
+| `tables` | the largest by the catalog's estimate: sizes, rows, dead rows, scans, last vacuum and analyze, foreign keys with no index (read for tables over 100,000 rows; null when not read); its newest valid index, `index_set` and, from PostgreSQL 16, when it was last read whole | 300, and `total` |
+| `indexes` | those that nothing read since the counters started, and the invalid ones: the invalid first, then the largest that keep no rule, then the largest that do (primary keys, unique ones); what creates again the first 20 that could be dropped | 100 |
+| `database_size` | exact, or the catalog's estimate | |
+
+Each section is `{ status: "ok", data, truncated? }` or `{ status: "unavailable", reason }`, with `reason` one of `timed_out`,
+`locked`, `denied`, `skipped` (no time left to start it) or `failed`: one that fails does not take the others with it. An answer
+past the sealed result's size loses its smallest tables and says `truncated`.
+
+`counters.since` is the database's `stats_reset` or, when it has none, the one of `pg_stat_bgwriter`, which a crash moves together
+with the counters; null when PostgreSQL says neither. `counters.source` says whose date it is. With `server`, usual from PostgreSQL
+15, it is not the database's: one created or restored later has younger counters. Then `counters.seen` is the oldest vacuum,
+analyze or, from 16, whole read that the database's own counters recorded: they have run at least since then. It is null when
+there is none.
+
+PostgreSQL keeps no date for an index. `newest_index` is the one with the highest oid, and `REINDEX CONCURRENTLY` gives a new
+one: it is the last index created or rebuilt. `index_set` stands for the valid indexes other than the primary key, by
+name, kind, columns, order and condition: a rebuild keeps it, a new or replaced index changes it, and it is null when there are none.
+
+A session's `state_since` is null for another role's. In `blocked_by` and `all`, pid `0` is a prepared
+transaction. Before PostgreSQL 14 `wait_seconds` is null.
+
+**What it never does.** It reads the catalog and the statistics, never a table's rows, in a READ ONLY transaction that is
+rolled back; every query is a constant. No grant is needed beyond connecting. PostgreSQL hides another role's state and
+query, and so does the answer (`query_hidden`). The role's own queries come without their values
+([`src/maskQuery.ts`](src/maskQuery.ts)): strings and numbers are `?`, comments are dropped, a utility statement is its verb
+alone, and a text that cannot be read with certainty is not shown (one with a no-break space outside a literal, for instance). The log holds ids, section names, codes and
+milliseconds.
+
+**What keeps it light on a database in trouble** ([`src/healthDatabase.ts`](src/healthDatabase.ts)):
+
+- one check at a time per database, two at once in all; the next is refused as `WORKER_BUSY` instead of waiting. It has its
+  own connections: the query explorer's turns are not touched;
+- `statement_timeout` 3 s and `lock_timeout` 300 ms, no parallel workers, no JIT. After 10 s no new section starts;
+- sizes are the catalog's estimates first; only 20 tables get their exact size and 20 indexes their definition, one
+  statement each, and three in a row that cannot be had end it;
+- when the caller has no time left, or the agent cancels, the statement in flight is cancelled on the server (a PostgreSQL
+  cancel request) and then the connection closes. From PostgreSQL 14 the server also ends by itself the statement of a worker that
+  died. Over TLS no cancel request is sent, since it would travel in clear: the server's own check and
+  `statement_timeout` end the statement;
+- one attempt to connect, and 500 checks per database and UTC day. The count is in this process's memory: a restart sets it to
+  zero, and each replica has its own.
+
+On PostgreSQL 16 a full check of a database with 20,000 tables took 0.1 to 0.3 s and about 11,000 to 27,000 page reads, nearly all
+from memory, with none to four indexes per table.
+
+| Code | When | The action |
+|---|---|---|
+| `WORKER_BUSY` | another check of this database runs, or two of others | stays `pending`: execute it again |
+| `DAILY_LIMIT_REACHED` | the database had its checks of the day | stays `pending` |
+| `HEALTH_DISABLED` | `SQL_BROWSER_HEALTH=off` | stays `pending` |
+| `LINK_ACCESS_DENIED` | its creator lacks `SQL_BROWSER_PERMISSION_HEALTH` at the link's NRN | `failed` |
+| `BAD_REQUEST` | `scope` is not one of the two | `failed` |
+| `ROLE_NOT_SUPPORTED` | the link connects as a superuser | `failed` |
+| `TOO_MANY_CONNECTIONS` | the server has no connection left (SQLSTATE `53300`) | `failed` |
+| `DATABASE_UNREACHABLE` | nothing answered, it refused the link's user, or the connection was lost | `failed` |
+| `QUERY_TIMEOUT` | the whole check did not end in time | `failed` |
+
+**The permission** is `service:query-explorer:read` unless `SQL_BROWSER_PERMISSION_HEALTH` names another. It is narrower than
+`service:link:read`, which the query explorer's reads ask for and nearly everyone who sees the link holds: a person may run a query
+and be refused a check. `/authz` answers that nobody holds an action it does not know, so
+name one only once it exists there.
+
 ## The read actions, step by step (`src/readAction.ts`)
 
 1. **Matched** by `specification.slug`, with an action `id` and a `link.id` (`[A-Za-z0-9-]{1,64}` each). An id this
@@ -451,12 +531,22 @@ The routes call `resolveConnection(link) → { host, port, database, user, passw
 | `NP_API_KEY`, `NP_API_URL` | injected by the agent at spawn; the worker reads and reports on link actions, reads links, their action specifications and authz with them (bash gets them too) |
 | `NP_SCOPE_ENTRYPOINT`, `NP_SERVICE_PATH`, `NP_OVERRIDES_PATH` | the bash route's entrypoint, `--service-path` and `--overrides-path`s (the image sets the first two) |
 | `NP_PACKAGE_NAME`, `NP_PACKAGE_VERSION`, `NP_COMMAND_TYPES`, `NP_AGENT_SOURCES` | the package's name (default `worker`; the image sets `postgres-db`) and version; the bridge's manifest fields, printed by `--describe` |
-| `SQL_BROWSER_RESOLVER` | `postgres-db`: the connection is read from the link and its service, and the worker runs only the three actions. **Unset (and no development URL): this worker does not run the query explorer, leaves the three actions alone, and runs bash for everything else** |
+| `SQL_BROWSER_RESOLVER` | `postgres-db`: the connection is read from the link and its service, and the worker runs only the query explorer's actions and `describe-health`. **Unset (and no development URL): this worker does not run the query explorer, leaves the three actions alone, and runs bash for everything else** |
 | `SQL_BROWSER_DEV_DATABASE_URL` | development resolver: the one database every link opens |
 | `SQL_BROWSER_STATEMENT_TIMEOUT_MS` | `statement_timeout` of each request, default 10000 (read only with a resolver) |
 | `SQL_BROWSER_CONNECT_TIMEOUT_MS` | how long opening the connection may take, default 3000 (read only with a resolver) |
 | `SQL_BROWSER_ROW_MAX_BYTES` | the most bytes one row may take as the database sends it, default 4194304 (read only with a resolver) |
 | `SQL_BROWSER_MAX_CONCURRENT_REQUESTS` | requests that hold a connection at once, default 8; the rest wait their turn up to the deadline (read only with a resolver) |
+| `SQL_BROWSER_HEALTH` | `on` (default) or `off`: `off` refuses every `describe-health` |
+| `SQL_BROWSER_PERMISSION_HEALTH` | the authz action `describe-health` asks for, default `service:query-explorer:read` |
+| `SQL_BROWSER_HEALTH_STATEMENT_TIMEOUT_MS` | `statement_timeout` of the health check, default 3000, 100 to 5000 |
+| `SQL_BROWSER_HEALTH_LOCK_TIMEOUT_MS` | its `lock_timeout`, default 300, 10 to 1000 |
+| `SQL_BROWSER_HEALTH_BUDGET_MS` | after this long no new section starts, default 10000, 1000 to 12000 |
+| `SQL_BROWSER_HEALTH_MAX_CONCURRENT` | checks at once, on different databases, default 2, 1 to 4 |
+| `SQL_BROWSER_HEALTH_DAILY_LIMIT` | checks of one database per UTC day, default 500, 1 to 2000 |
+
+The health settings are read only with a resolver. The worker does not start with one it cannot use: another word, a name that is no
+authz action, or a number out of its range.
 
 On the query explorer's pin, the agent's key reads the action and PATCHes it (service-api asks `service:action:write` for a PATCH), reads the link
 (and its secrets, for `postgres-db`), the link specification's action specifications, and `/authz`.
@@ -469,6 +559,7 @@ dev/setup.sh        # the local database: container sql-browser-postgres, 127.0.
 bun run test        # unit + integration against that database (the integration suites skip, saying why, without it; in CI they fail)
 bun run typecheck
 bun run lint
+dev/test-health.sh  # the health check on PostgreSQL 13 to 17, each in a container of its own; `dev/test-health.sh 16` for one
 ```
 
 Run one action through the real worker against the local database, with nullplatform replaced by a stand-in that lives
@@ -478,6 +569,7 @@ in `results.execution_input` until `execution_expires_at`, and a `service:action
 
 ```bash
 bun dev/run.ts describe-database
+bun dev/run.ts describe-health full                       # or: locks
 bun dev/run.ts run-query "SELECT * FROM order_totals ORDER BY total DESC" 5
 bun dev/run.ts run-statement "INSERT INTO …" write        # browser_ro cannot write: QUERY_FAILED (SQLSTATE 42501)
 bun run build && SQL_BROWSER_DEV_WORKER=./dist/worker bun dev/run.ts run-query "SELECT 1"     # the compiled binary
@@ -500,7 +592,8 @@ SQL_BROWSER_DEV_API_PORT=55450 bun run dev:api    # another port; SQL_BROWSER_* 
 It serves one `postgres-db` service (`svc-shop-db`, the id the plugin harness uses) with four links: one that can be
 queried, one still `creating`, one whose user lacks `service:link:read` (`LINK_ACCESS_DENIED`) and one on an application
 the user does not reach (403). Actions live in memory. Point the query explorer plugin's development harness at it
-with `?plugin=<the plugin's origin>&service=postgres-db&api=http://127.0.0.1:55441`.
+with `?plugin=<the plugin's origin>&service=postgres-db&api=http://127.0.0.1:55441`. The health check's plugin sits on one
+link: add `&link=0a6f2c1e-58c3-4f0b-9d57-1b1f6f3a4c01&open=link.section`.
 
 `dev/seed.sql` builds `shop`: `public.customers` (60), `products` (40), `orders` (200), `order_items` (500), the view
 `order_totals`, `analytics.daily_revenue` (14), and the role `browser_ro` (`CONNECT`, `USAGE`, `SELECT`).
@@ -514,14 +607,15 @@ with `?plugin=<the plugin's origin>&service=postgres-db&api=http://127.0.0.1:554
    every push to a pull request as `beta/services/postgresql-k8s:test-<branch>-<short sha>`. Locally:
    `docker build -t postgresql-k8s .` from the repository root. Pin it twice, as in
    [Two pins of one image](#two-pins-of-one-image).
-2. **The three action specifications** of [`postgres-db/specs/links/database-user/actions/`](../postgres-db/specs/links/database-user/actions) on the link
+2. **The four action specifications** of [`postgres-db/specs/links/database-user/actions/`](../postgres-db/specs/links/database-user/actions) on the link
    specification (`database-user` of `postgres-db`). The publish stack (`postgres-db/publish`) does not register
    link action specifications yet (tofu-modules' `service_package_publish` publishes only service actions): they are
    created with `POST /link_specification/{id}/action_specification`.
 3. **An agent channel** on source `service` whose filter routes `specification.slug` in `run-statement`, `run-query`,
-   `describe-database` to the query explorer's pin (`SQL_BROWSER_RESOLVER` set); the service's own channel excludes
+   `describe-database`, `describe-health` to the query explorer's pin (`SQL_BROWSER_RESOLVER` set); the service's own channel excludes
    them (`specification.slug` `$nin` them). The reads' `service:action:execute` deliveries come on the same source and
    are synchronous with one responder: this has to be the only agent channel that matches them at the link's NRN.
+   Change the channels before registering `describe-health`: an action nobody receives ends as `no_channel`.
 
 ### Approval rules
 

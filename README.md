@@ -12,6 +12,7 @@ The service lives under [`postgres-db/`](./postgres-db) so the repo stays open f
 - Exposes `HOSTNAME` / `PORT` / `DBNAME` from the service and `USERNAME` / `PASSWORD` (secret) per link
 - Supports ad-hoc `run-ddl-query` and `run-dml-query` actions executed by a throw-away client pod
 - Declares the query explorer's three custom link actions (`specs/links/database-user/actions/`), run by the image's worker ([`worker/`](./worker)), not by a workflow. The two reads (`describe-database`, `run-query`) are synchronous (`execution: sync`, `persist_result: false`): each one runs at most once, is answered in the call that executes it and its result is never stored; `run-statement` stays `async`
+- Declares the health check of a link's database, `describe-health`, in the same place: a synchronous action too, run by the same worker ([The health check](./worker/README.md#the-health-check-srchealthts))
 
 ## Repository Layout
 
@@ -144,7 +145,7 @@ The link `database-user` and the actions `run-ddl-query` and `run-dml-query` com
 
 Prerequisites: an agent whose `TAGS` match the channel's `tags_selectors`, with `public.ecr.aws/nullplatform/*` in `worker.allowedRegistries` and `np-postgres-db` in its `worker_orchestrated_packages` (the worker then runs as the agent's service account, the one with the RBAC above), on a cluster that meets the [cluster prerequisites](#cluster-prerequisites).
 
-The query explorer's link actions need one more pin of the same image, to a worker with `SQL_BROWSER_RESOLVER=postgres-db` and an API key that can read link secrets, fed by its own agent channel: source `service`, filtered by `specification.slug` in `describe-database`, `run-query` and `run-statement`. The service's own channel then excludes the three slugs (`specification.slug` `$nin` them). A worker without `SQL_BROWSER_RESOLVER` leaves those actions alone, so the service's worker does nothing with one it gets; a worker with it leaves every other command alone and never runs the entrypoint, so the query explorer's worker does nothing with a service command it gets. See [Two pins of one image](./worker/README.md#two-pins-of-one-image).
+The query explorer's link actions need one more pin of the same image, to a worker with `SQL_BROWSER_RESOLVER=postgres-db` and an API key that can read link secrets, fed by its own agent channel: source `service`, filtered by `specification.slug` in `describe-database`, `run-query`, `run-statement` and `describe-health`. The service's own channel then excludes the four slugs (`specification.slug` `$nin` them). A worker without `SQL_BROWSER_RESOLVER` leaves those actions alone, so the service's worker does nothing with one it gets; a worker with it leaves every other command alone and never runs the entrypoint, so the query explorer's worker does nothing with a service command it gets. See [Two pins of one image](./worker/README.md#two-pins-of-one-image).
 
 ## How the package is published
 

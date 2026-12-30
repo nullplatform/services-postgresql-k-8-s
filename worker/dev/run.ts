@@ -4,6 +4,7 @@
  *
  *   bun dev/run.ts describe-database
  *   bun dev/run.ts run-query "SELECT * FROM customers ORDER BY id" 5
+ *   bun dev/run.ts describe-health full
  *   bun dev/run.ts run-statement "INSERT INTO notes (body) VALUES ('x')" write
  *
  * The stand-in answers what the worker asks the platform: the token exchange, the action, the link
@@ -29,8 +30,8 @@ import { type Sealed, createReplyKey, openSealed } from "../src/seal";
 import { actionsDir, DEV_DATABASE_URL as NAME, devDatabaseUrl, root } from "./database-url";
 
 const [slug, sql, extra] = process.argv.slice(2);
-if (slug !== "describe-database" && slug !== "run-query" && slug !== "run-statement") {
-  console.error('usage: bun dev/run.ts describe-database | run-query "<sql>" [limit] | run-statement "<sql>" write|destructive');
+if (slug !== "describe-database" && slug !== "describe-health" && slug !== "run-query" && slug !== "run-statement") {
+  console.error('usage: bun dev/run.ts describe-database | describe-health full|locks | run-query "<sql>" [limit] | run-statement "<sql>" write|destructive');
   process.exit(2);
 }
 
@@ -49,7 +50,7 @@ const USER = "dev-user";
 const client = createReplyKey();
 const read = slug !== "run-statement";
 const parameters: Record<string, unknown> =
-  slug === "describe-database" ? {} : slug === "run-query" ? { sql, ...(extra === undefined ? {} : { limit: Number(extra) }) } : { sql, kind: extra ?? "write" };
+  slug === "describe-database" ? {} : slug === "describe-health" ? { scope: sql ?? "full" } : slug === "run-query" ? { sql, ...(extra === undefined ? {} : { limit: Number(extra) }) } : { sql, kind: extra ?? "write" };
 const action: { id: string; link_id: string; status: string; specification_id: string; created_by: string; parameters: Record<string, unknown>; results: Record<string, unknown> } = {
   id: ACTION,
   link_id: LINK,

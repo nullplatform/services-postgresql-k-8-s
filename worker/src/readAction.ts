@@ -111,9 +111,8 @@ async function verify(platform: Platform, linkId: string, actionId: string): Pro
  * The user who created the action holds the read's permission at the link's own NRN: the same
  * check the services API makes to read the link. A check that cannot be made refuses.
  */
-export async function checkPermission(platform: Platform, linkId: string, { link, slug, createdBy }: Pick<Verified, "link" | "slug" | "createdBy">): Promise<void> {
+export async function checkPermission(platform: Platform, linkId: string, { link, slug, createdBy }: Pick<Verified, "link" | "createdBy"> & { slug: string }, permission: string): Promise<void> {
   if (typeof link.entity_nrn !== "string" || !link.entity_nrn) throw new CommandError(`link ${linkId} has no NRN to check permissions at`, 403, "LINK_ACCESS_DENIED");
-  const permission = LINK_PERMISSION[slug];
   let granted: boolean;
   try {
     granted = await platform.isActionGranted(createdBy, permission, link.entity_nrn);
@@ -238,7 +237,7 @@ export function createReadActionHandler({ platform, database, resolveConnection,
     let payload: SealedPayload;
     try {
       // Before anything touches the database; after the claim, so only a run that holds the action reports a refusal.
-      await checkPermission(platform, linkId, verified);
+      await checkPermission(platform, linkId, verified, LINK_PERMISSION[verified.slug]);
       const connection = await resolveConnection(verified.link);
       // Known to the scrubber from here on, whatever fails next.
       secrets.push(connection.password);

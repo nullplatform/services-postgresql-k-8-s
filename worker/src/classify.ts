@@ -60,16 +60,16 @@ const isServerFunction = (name: string) => SERVER_FUNCTIONS.has(name) || SERVER_
  * every character past ASCII, since it takes any byte >= 0x80 (`año`, `tñE` and `x€` are each one
  * identifier); after the first, digits and `$` too. A dollar quote's tag is made the same way, less `$`.
  */
-const identStart = (c: string | undefined) => c !== undefined && (/[A-Za-z_]/.test(c) || c.charCodeAt(0) >= 0x80);
-const identPart = (c: string | undefined) => identStart(c) || (c !== undefined && /[0-9$]/.test(c));
+export const identStart = (c: string | undefined) => c !== undefined && (/[A-Za-z_]/.test(c) || c.charCodeAt(0) >= 0x80);
+export const identPart = (c: string | undefined) => identStart(c) || (c !== undefined && /[0-9$]/.test(c));
 /** Keywords are ASCII, and PostgreSQL folds only ASCII: `ſelect` is an identifier, never SELECT. */
-const upper = (word: string) => word.replace(/[a-z]+/g, (letters) => letters.toUpperCase());
+export const upper = (word: string) => word.replace(/[a-z]+/g, (letters) => letters.toUpperCase());
 /**
  * Past the quote that continues a string closed just before `from`, or -1. `'a'<newline>'b'` is one
  * string: between the two, spaces and `--` comments with at least one line break. A continued
  * E-string keeps its backslash escapes, so the continuation has to be read as part of it.
  */
-function continuation(sql: string, from: number): number {
+export function continuation(sql: string, from: number): number {
   let j = from;
   let newline = false;
   for (;;) {
@@ -113,7 +113,7 @@ function nextCode(sql: string, from: number): number {
 }
 
 /** The `$tag$` that opens a dollar quote at `i` (`$$` included), or null. */
-function dollarTag(sql: string, i: number): string | null {
+export function dollarTag(sql: string, i: number): string | null {
   if (sql[i] !== "$") return null;
   let j = i + 1;
   if (identStart(sql[j])) while (identPart(sql[j]) && sql[j] !== "$") j++;
