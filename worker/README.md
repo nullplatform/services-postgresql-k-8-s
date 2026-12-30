@@ -105,7 +105,8 @@ plugin ── polls GET /link/{id}/action/{actionId} until it ended; opens `seal
 
 The notification only says WHICH action to run: its `id` and `link.id` (and `specification.slug`, for routing). The
 action and its parameters are read back from service-api with the agent's key, never cached, and its specification from
-the link specification's action specifications, cached for an hour; the envelope's own `parameters` are ignored. An
+the link specification's action specifications, cached for an hour and read again, once, before an action is left alone
+for its specification, so one created or changed since is found; the envelope's own `parameters` are ignored. An
 approval configured on `service:action:create` holds the action in `pending_create`; the worker leaves it alone and runs
 it on the notification that follows the approval (`pending`).
 
@@ -187,8 +188,10 @@ specification ids and slugs, and `execution_expires_at`, which tells the action'
    names none), which the worker counts from the delivery's arrival on its own clock: it never compares it with
    service-api's. The database step, the wait for a turn and the claim included, gets what is left of it, less 2 s for
    the close and 2 s for the answer to travel back: 16 s of the 20 s, less steps 2 to 4. With nothing left by then the
-   read is `EXECUTION_EXPIRED`; with no turn while it lasts, `WORKER_BUSY`; neither claims the action or touches the
-   database. A read still running when it is up is stopped (`QUERY_TIMEOUT`).
+   read is `EXECUTION_EXPIRED`; with no turn while it lasts, or one that comes with less than 100 ms left,
+   `WORKER_BUSY`; neither claims the action or touches the database. Once connected, `statement_timeout` is what is
+   left when that is less than its 10 s, so the statement does not go on in the server after the read was stopped; with
+   less than 100 ms left the statement is not sent. Both are `QUERY_TIMEOUT`.
 7. The answer is sealed (seal v1, bound to the action id) to the action's reply key. The plugin opens it with the
    private half of that key pair and then drops it.
 8. The close: `PATCH { status: success }`, or `{ status: failed, results: { error: { code } } }`, never anything of the
@@ -341,7 +344,7 @@ extension.
 | `WRITE_STATEMENT`, `DESTRUCTIVE_STATEMENT` | `results.error.code` | the statement writes: run it as `run-statement` with that kind |
 | `QUERY_FAILED` | `results.error.code` | the database refused the statement (message, `sqlstate`, `position` sealed) |
 | `SEVERAL_STATEMENTS` | `results.error.code` | more than one statement in the text |
-| `QUERY_TIMEOUT`, `QUERY_CANCELED` | `results.error.code` | `statement_timeout`, or a cancel on the server |
+| `QUERY_TIMEOUT`, `QUERY_CANCELED` | `results.error.code` | `statement_timeout`, a sync read's time running out, or a cancel on the server |
 | `DATABASE_UNREACHABLE` | `results.error.code` | the connection could not be opened or was lost |
 | `ROLE_NOT_SUPPORTED` | `results.error.code` | the link's database role is a superuser (a link with admin access): see [Read-only](#read-only-what-enforces-it-and-what-it-does-not-cover) |
 | `ROLE_CHECK_FAILED` | `results.error.code` | the link's database role could not be checked, so nothing ran |
@@ -413,8 +416,8 @@ turned off, so that only the transaction stands in the way):
 - **One statement per request**: the extended protocol takes one, so `select 1; drop table x` is refused whole.
 - **The transaction cannot be reopened for writing from inside a statement**.
 - **Nothing carries over to the next request**: session settings, advisory locks and prepared statements die with the connection.
-- **Bounded time and size**: `statement_timeout` (10 s by default), `limit + 1` rows, 512 KiB, 2000 characters per
-  cell, 4 MiB per row on the wire. `COPY … TO STDOUT` is refused. A database that stops answering is dropped at the
+- **Bounded time and size**: `statement_timeout` (10 s by default, less when a sync read has less left), `limit + 1`
+  rows, 512 KiB, 2000 characters per cell, 4 MiB per row on the wire. `COPY … TO STDOUT` is refused. A database that stops answering is dropped at the
   worker's own deadline.
 
 What it does **not** protect against — **the real boundary is the database role the link connects as**: anything the
@@ -519,6 +522,34 @@ with `?plugin=<the plugin's origin>&service=postgres-db&api=http://127.0.0.1:554
    `describe-database` to the query explorer's pin (`SQL_BROWSER_RESOLVER` set); the service's own channel excludes
    them (`specification.slug` `$nin` them). The reads' `service:action:execute` deliveries come on the same source and
    are synchronous with one responder: this has to be the only agent channel that matches them at the link's NRN.
+
+### Approval rules
+
+An approval rule on `service:action:create` is recommended for writes (`run-statement`), not for reads. A sync read is
+answered only in the call that executes it, so one that waits for an approval does not run when it is approved: whoever
+asked for it has to come back and execute it.
+
+### Changing the reads to sync
+
+A release of this repository does not apply the action specifications. Change them last, in this order:
+
+1. service-api with sync actions. An older one drops the annotations with no error and the reads fail: after step 6,
+   read the specifications back and check that `execution` is there.
+2. The explorer's plugin that executes them, published and installed.
+3. This worker, updated wherever the query explorer's pin runs.
+4. One agent channel for each read: the service's own channel excludes their slugs, as above. Sync reads require
+   it, since only one channel may answer them.
+5. No read waiting for its approval: finish or cancel them. One created before the change has a `reply_key` parameter,
+   which a sync read does not take, and would end `failed` (`BAD_REQUEST`).
+6. The specifications of `describe-database` and `run-query`. Explorer pages already open need a reload.
+
+To go back:
+
+1. Finish or cancel the reads that wait for an approval or have not run: they have no `reply_key`, which an async read
+   needs.
+2. The specifications first, each in one update: without `execution`, `persist_result` and `timeout_ms`, and with the
+   `reply_key` parameter and the results schema they had before. The worker needs no restart.
+3. Only if needed, the worker and then the plugin: both also serve async reads.
 
 ## Known limits
 

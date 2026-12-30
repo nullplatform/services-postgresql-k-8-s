@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { DatabaseConnection } from "../src/connection";
-import type { Link, LinkAction, LinkActionReport, Platform } from "../src/platform";
+import type { Link, LinkAction, LinkActionReport, Platform, Specification } from "../src/platform";
 import { type Database, QueryError, type QueryResult, type TransactionMode } from "../src/postgres";
 import { createStatementHandler, isStatementPayload, STATEMENT_PERMISSIONS } from "../src/statement";
 
@@ -13,6 +13,9 @@ interface Options {
   link?: Link;
   fail?: Error;
   answer?: Partial<QueryResult>;
+  /** The link's action specifications as the worker cached them, and as they are now. */
+  specs?: Specification[];
+  freshSpecs?: Specification[];
   /** The permissions the action's creator holds; every one the worker asks for by default. */
   granted?: readonly string[] | Error;
 }
@@ -21,14 +24,18 @@ interface Options {
  * service-api as a fake that keeps one action: a PATCH merges results and replaces the status,
  * and every read returns what is stored then.
  */
-function fakeServiceApi(action: Partial<LinkAction>, { link = LINK, granted = STATEMENT_PERMISSIONS }: Options = {}) {
+function fakeServiceApi(action: Partial<LinkAction>, { link = LINK, granted = STATEMENT_PERMISSIONS, specs = SPECS, freshSpecs = specs }: Options = {}) {
   const stored: LinkAction = { id: "act-1", status: "pending", specification_id: "as-run", created_by: "user-7", results: {}, ...action };
   const reports: LinkActionReport[] = [];
   const asked: Array<{ user: string; permission: string; nrn: string }> = [];
+  const lists: string[] = [];
   const platform = {
     getLinkAction: async () => structuredClone(stored),
     getLink: async () => link,
-    listLinkActionSpecifications: async () => SPECS,
+    listLinkActionSpecifications: async (_id: string, list?: { fresh?: boolean }) => {
+      lists.push(list?.fresh ? "fresh" : "cached");
+      return list?.fresh ? freshSpecs : specs;
+    },
     isActionGranted: async (user: string, permission: string, nrn: string) => {
       asked.push({ user, permission, nrn });
       if (granted instanceof Error) throw granted;
@@ -40,7 +47,7 @@ function fakeServiceApi(action: Partial<LinkAction>, { link = LINK, granted = ST
       stored.results = { ...stored.results, ...report.results };
     },
   } as unknown as Platform;
-  return { platform, stored, reports, asked };
+  return { platform, stored, reports, asked, lists };
 }
 
 function fakeDatabase({ fail, answer }: Options = {}) {
@@ -63,6 +70,34 @@ function setup(action: Partial<LinkAction> & { parameters?: Record<string, unkno
   const handler = createStatementHandler({ platform: api.platform, database, resolveConnection: async () => CONNECTION, log: (text) => void logged.push(text), claimSettleMs: 0, reportRetryMs: [0, 0, 0] });
   return { handler, payload: PAYLOAD, database, ran, logged, ...api };
 }
+
+describe("run-statement: a specification created or changed after its list was cached", () => {
+  const action = { parameters: { sql: "insert into tasks values (1)", kind: "write" } };
+  const sync = SPECS.map((spec) => ({ ...spec, annotations: { execution: "sync" } }));
+
+  test("no longer sync, or not in the cached list: the list is read again, once, and the statement runs", async () => {
+    for (const specs of [sync, SPECS.filter((spec) => spec.slug !== "run-statement")]) {
+      const { handler, payload, lists, ran } = setup(action, { specs, freshSpecs: SPECS });
+      expect(await handler(payload)).toMatchObject({ status: "success" });
+      expect([lists, ran.length]).toEqual([["cached", "fresh"], 1]);
+    }
+  });
+
+  test("still sync, or in neither list: refused after the second read, and left as it is", async () => {
+    for (const [specs, code] of [[sync, "ACTION_IS_SYNC"], [[], "NOT_A_STATEMENT_ACTION"]] as const) {
+      const { handler, payload, lists, ran, reports, logged } = setup(action, { specs: [...specs] });
+      expect(await handler(payload)).toMatchObject({ status: "ignored" });
+      expect([lists, ran, reports]).toEqual([["cached", "fresh"], [], []]);
+      expect(logged.join()).toContain(code);
+    }
+  });
+
+  test("a cached copy the statement can use is not read again", async () => {
+    const { handler, payload, lists } = setup(action);
+    expect(await handler(payload)).toMatchObject({ status: "success" });
+    expect(lists).toEqual(["cached"]);
+  });
+});
 
 describe("run-statement", () => {
   test("matches by the specification's slug alone: run-statement, complete or not; nothing else", () => {

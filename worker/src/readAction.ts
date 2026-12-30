@@ -38,7 +38,7 @@
 import { randomUUID } from "node:crypto";
 import { classify } from "./classify";
 import type { DatabaseConnection, ResolveConnection } from "./connection";
-import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError, REPORT_RETRY_MS } from "./platform";
+import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError, REPORT_RETRY_MS, actionSpecificationOf } from "./platform";
 import { codeOf, logText } from "./logText";
 import { type Database, type QueryResult, QueryError, type RequestOptions, redact } from "./postgres";
 import { CommandError, type QueryParameters, READ_ACTIONS, type ReadActionSlug, type ReadParameters, isSyncSpecification, parseReadParameters } from "./protocol";
@@ -90,7 +90,7 @@ async function verify(platform: Platform, linkId: string, actionId: string): Pro
   if (action.status !== "pending") throw new CommandError(`action ${actionId} is ${action.status ?? "unknown"}, not pending`, 409, "ACTION_NOT_PENDING");
   const link = await platform.getLink(linkId, { secrets: false });
   if (!link.specification_id) throw new CommandError(`link ${linkId} names no specification`, 409, "LINK_NOT_READY");
-  const specification = (await platform.listLinkActionSpecifications(link.specification_id)).find((spec) => spec.id === action.specification_id);
+  const specification = await actionSpecificationOf(platform, link.specification_id, action.specification_id, (spec) => isReadSlug(spec.slug) && !isSyncSpecification(spec));
   const slug = specification?.slug;
   if (!isReadSlug(slug)) throw new CommandError(`action ${actionId} is not one of the link's read actions (${READ_ACTIONS.join(", ")})`, 403, "NOT_A_READ_ACTION");
   // A sync action runs only through its execute call (syncAction.ts): this delivery leaves it alone.

@@ -83,6 +83,16 @@ export interface Platform {
   moveLinkAction(linkId: string, actionId: string, report: LinkActionReport, timeoutMs: number): Promise<LinkAction>;
 }
 
+/**
+ * An action's specification, by its id: from the cached list when that copy is `usable`; read again, once, when it is
+ * not or the list does not hold it, since it may have been created or changed after the list was cached.
+ */
+export async function actionSpecificationOf(platform: Pick<Platform, "listLinkActionSpecifications">, linkSpecificationId: string, id: string | undefined, usable: (specification: Specification) => boolean): Promise<Specification | undefined> {
+  const find = (specifications: Specification[]) => specifications.find((specification) => specification.id === id);
+  const cached = find(await platform.listLinkActionSpecifications(linkSpecificationId));
+  return cached && usable(cached) ? cached : find(await platform.listLinkActionSpecifications(linkSpecificationId, { fresh: true }));
+}
+
 interface Options {
   apiUrl?: string;
   apiKey?: string;
