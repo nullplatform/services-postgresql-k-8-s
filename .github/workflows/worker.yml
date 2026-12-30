@@ -31,3 +31,21 @@ jobs:
       - run: bun run test
       - run: bun run typecheck
       - run: bun run lint
+
+  # The health check reads the catalog, which changes between versions: its integration suite, on each one.
+  health:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [13, 14, 15, 16, 17]
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - run: bun install --frozen-lockfile
+      - run: dev/test-health.sh ${{ matrix.postgres }}

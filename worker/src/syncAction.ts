@@ -40,7 +40,8 @@
  *      What it answers holds the reply key the answer is sealed to and the parameters the read runs
  *      with. Refused (409), nothing runs: CLAIM_LOST, the code alone. With no clear answer it may have
  *      been stored: the action, read again, says whether it was.
- *   5. the database, exactly as a durable read, READ ONLY.
+ *   5. the database, exactly as a durable read, READ ONLY. `describe-health` (the health check, healthDatabase.ts)
+ *      goes through the same steps with its own permission, its own limits and its own connection.
  *   6. the answer sealed (seal.ts v1, bound to the action id), the close, tried until it is stored or
  *      the time to answer runs out, and then the answer.
  *
@@ -55,12 +56,14 @@
  *
  * Nothing of the statement, the reply key, the rows or the database's words is logged.
  */
-import type { ResolveConnection } from "./connection";
+import type { DatabaseConnection, ResolveConnection } from "./connection";
+import { fitHealth } from "./health";
+import type { HealthDatabase, HealthRequest } from "./healthDatabase";
 import { codeOf, logText } from "./logText";
 import { type LinkAction, type LinkActionReport, type Platform, PlatformError, type Specification } from "./platform";
 import type { Database, QueryResult } from "./postgres";
-import { CommandError, READ_ACTIONS, isSyncReadSpecification, parseSyncReadParameters, syncTimeoutMs } from "./protocol";
-import { ID, type Verified, checkPermission, describeError, fitRows, isReadSlug, record, runOnDatabase, scrub } from "./readAction";
+import { CommandError, HEALTH_ACTION, SYNC_READ_ACTIONS, type SyncReadActionSlug, type SyncReadParameters, isSyncReadSpecification, parseSyncReadParameters, syncTimeoutMs } from "./protocol";
+import { ID, LINK_PERMISSION, type Verified, checkPermission, describeError, fitRows, record, runOnDatabase, scrub } from "./readAction";
 import { SEALED_MAX_BYTES, type Sealed, type SealedPayload, checkReplyKey, seal } from "./seal";
 
 /** The action service-api delivers a synchronous action's execution under. */
@@ -97,6 +100,8 @@ const isRefusal = (error: unknown): error is PlatformError => error instanceof P
  */
 export const FINAL_REFUSALS: readonly string[] = ["BAD_REQUEST", "LINK_ACCESS_DENIED", "WRITE_STATEMENT", "DESTRUCTIVE_STATEMENT", "SERVICE_NOT_SUPPORTED"];
 
+const isSyncReadSlug = (slug: unknown): slug is SyncReadActionSlug => (SYNC_READ_ACTIONS as readonly unknown[]).includes(slug);
+
 /** Whether a payload is a synchronous execution: by its action alone, so that none ever reaches a durable route. */
 export function isSyncPayload(payload: Record<string, unknown>): boolean {
   return payload.action === EXECUTE_ACTION;
@@ -105,12 +110,21 @@ export function isSyncPayload(payload: Record<string, unknown>): boolean {
 /** What the worker answers an execution with, on stdout: the only place the answer ever is. `error` makes it a failure. */
 export type SyncAnswer = { sealed: Sealed; error?: undefined } | { error: { code: string }; sealed?: Sealed };
 
-export type SyncActionHandler = (payload: Record<string, unknown>) => Promise<SyncAnswer>;
+/** `signal`: aborted when the agent gives up on the delivery, or the worker stops. */
+export type SyncActionHandler = (payload: Record<string, unknown>, context?: { signal?: AbortSignal }) => Promise<SyncAnswer>;
+
+/** What runs `describe-health`, and what its creator must hold at the link's NRN. */
+export interface HealthCheck {
+  database: HealthDatabase;
+  permission: string;
+}
 
 export interface SyncActionOptions {
   platform: Platform;
   database: Database;
   resolveConnection: ResolveConnection;
+  /** The health check; without it every `describe-health` is refused as HEALTH_DISABLED, and stays `pending`. */
+  health?: HealthCheck;
   /** The worker's log (stderr): ids, slugs and codes only. */
   log?: (text: string) => void;
   /** The most bytes of plaintext one sealed answer holds (SEALED_MAX_BYTES); the tests lower it. */
@@ -132,7 +146,8 @@ interface Delivery {
 }
 
 /** The action as verified, still `pending`. */
-interface SyncVerified extends Pick<Verified, "link" | "slug" | "createdBy"> {
+interface SyncVerified extends Pick<Verified, "link" | "createdBy"> {
+  slug: SyncReadActionSlug;
   /** As stored: checked once the delivery is known to be the action's. */
   parameters: unknown;
   /** The key of the execution that holds the action: its `results.execution_input.reply_key`. */
@@ -163,7 +178,9 @@ function replyKeyOf(action: LinkAction): string {
   return replyKey;
 }
 
-export function createSyncActionHandler({ platform, database, resolveConnection, log = (text: string) => console.error(text), sealMaxBytes = SEALED_MAX_BYTES, now = Date.now, sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)) }: SyncActionOptions): SyncActionHandler {
+const checkHealth = ({ database }: HealthCheck, connection: DatabaseConnection, { scope }: SyncReadParameters, request: HealthRequest) => database.check(connection, scope!, request);
+
+export function createSyncActionHandler({ platform, database, resolveConnection, health, log = (text: string) => console.error(text), sealMaxBytes = SEALED_MAX_BYTES, now = Date.now, sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)) }: SyncActionOptions): SyncActionHandler {
   // In this process, an execution is taken before the first await: a second delivery of it while the
   // first runs is refused. Released with the answer. By execution and not by action, so that a late
   // delivery of an earlier one does not turn the current one away.
@@ -186,7 +203,7 @@ export function createSyncActionHandler({ platform, database, resolveConnection,
     const cached = find(await platform.listLinkActionSpecifications(link.specification_id));
     const specification = isSyncReadSpecification(cached) ? cached : find(await platform.listLinkActionSpecifications(link.specification_id, { fresh: true }));
     const slug = specification?.slug;
-    if (!isReadSlug(slug) || slug !== deliveredSlug) throw new CommandError(`action ${actionId} is not one of the link's read actions (${READ_ACTIONS.join(", ")})`, 403, "NOT_A_READ_ACTION");
+    if (!isSyncReadSlug(slug) || slug !== deliveredSlug) throw new CommandError(`action ${actionId} is not one of the link's read actions (${SYNC_READ_ACTIONS.join(", ")})`, 403, "NOT_A_READ_ACTION");
     if (!isSyncReadSpecification(specification)) throw new CommandError(`action ${actionId} is not a synchronous one whose result is not persisted`, 409, "ACTION_NOT_SYNC");
     if (link.status !== "active" && link.status !== "updating") throw new CommandError(`link ${linkId} is not active (status ${link.status ?? "unknown"})`, 409, "LINK_NOT_READY");
     const storedExpiry = record(action.results)?.execution_expires_at;
@@ -263,7 +280,7 @@ export function createSyncActionHandler({ platform, database, resolveConnection,
     }
   }
 
-  async function run(delivery: Delivery): Promise<SyncAnswer> {
+  async function run(delivery: Delivery, signal?: AbortSignal): Promise<SyncAnswer> {
     const { actionId } = delivery;
     const received = now();
     let verified: SyncVerified;
@@ -292,16 +309,20 @@ export function createSyncActionHandler({ platform, database, resolveConnection,
     };
     try {
       const parameters = parseSyncReadParameters(slug, verified.parameters);
-      await checkPermission(platform, delivery.linkId, verified);
+      if (slug === HEALTH_ACTION && !health) throw new CommandError("the health check is turned off on this worker", 409, "HEALTH_DISABLED");
+      await checkPermission(platform, delivery.linkId, verified, slug === HEALTH_ACTION ? health!.permission : LINK_PERMISSION[slug]);
       const connection = await resolveConnection(link);
       // Known to the scrubber from here on, whatever fails next.
       secrets.push(connection.password);
       const onTurn = async (leftMs: number) => {
         const stored = parseSyncReadParameters(slug, (await take(leftMs)).parameters);
         // What runs is what the claim returned: the statement was classified before it.
-        if (stored.sql !== parameters.sql || stored.limit !== parameters.limit) throw new CommandError(`the parameters of action ${actionId} changed while it was being executed`, 400);
+        if (stored.sql !== parameters.sql || stored.limit !== parameters.limit || stored.scope !== parameters.scope) throw new CommandError(`the parameters of action ${actionId} changed while it was being executed`, 400);
       };
-      let data = await runOnDatabase(database, { slug, parameters }, connection, { timeLeftMs: timeLeft(), onTurn });
+      let data =
+        slug === HEALTH_ACTION
+          ? fitHealth(await checkHealth(health!, connection, parameters, { timeLeftMs: timeLeft(), onTurn, signal, note: (text) => log(`[sql-browser] ${slug} ${actionId}: ${text}`) }), sealMaxBytes)
+          : await runOnDatabase(database, { slug, parameters }, connection, { timeLeftMs: timeLeft(), onTurn });
       if (slug === "run-query") {
         const fitted = fitRows(data as QueryResult, sealMaxBytes);
         if (!fitted) throw new CommandError(`the answer's columns alone take more than the ${sealMaxBytes} bytes one answer may hold`, 413, "RESULT_TOO_LARGE");
@@ -327,7 +348,7 @@ export function createSyncActionHandler({ platform, database, resolveConnection,
     }
   }
 
-  return async (payload) => {
+  return async (payload, context) => {
     const delivery = deliveryOf(payload);
     if (!delivery) {
       log("[sql-browser] an execution delivery with a malformed action id, link id, slug or requester was refused");
@@ -338,7 +359,7 @@ export function createSyncActionHandler({ platform, database, resolveConnection,
     if (running.has(execution)) return failure(new CommandError(`action ${actionId} is already being executed by this worker`, 409, "ALREADY_TAKEN"), actionId);
     running.add(execution);
     try {
-      return await run(delivery);
+      return await run(delivery, context?.signal);
     } finally {
       running.delete(execution);
     }

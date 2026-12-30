@@ -1,7 +1,8 @@
 /**
  * The services/postgresql-k8s image's worker. The controlplane agent spawns the image and hands it
  * every command over gRPC (or execs it with one document); the query explorer's link actions
- * (`describe-database`, `run-query`, `run-statement`; the reads as synchronous actions) are run
+ * (`describe-database`, `run-query`, `run-statement`; the reads as synchronous actions) and the health
+ * check (`describe-health`) are run
  * here, and everything else runs the postgres-db bash entrypoint as worker-bridge does (see
  * plugin.ts). Nothing is exposed inbound.
  *
@@ -12,6 +13,8 @@
 import { main } from "@nullplatform/plugin";
 import { type Mirror, bridgeConfigOf } from "./bridge";
 import { ConnectionConfigError, configuredResolver } from "./connection";
+import { createHealthDatabase } from "./healthDatabase";
+import { HealthConfigError, type HealthSettings, configuredHealth } from "./healthSettings";
 import { createPlatform } from "./platform";
 import { createWorker, leaveAlone, leaveSyncAlone } from "./plugin";
 import { DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_MAX_CONCURRENT, DEFAULT_ROW_MAX_BYTES, DEFAULT_STATEMENT_TIMEOUT_MS, createPostgres } from "./postgres";
@@ -38,10 +41,12 @@ const stderrOnly: Mirror = { stdout: (text) => void process.stderr.write(text), 
 // all is not an error: this worker is then not the query explorer's.
 const platform = createPlatform({ apiUrl: env.NP_API_URL, apiKey: env.NP_API_KEY });
 let resolver: ReturnType<typeof configuredResolver>;
+let healthSettings: HealthSettings | undefined;
 try {
   resolver = configuredResolver(env, platform);
+  if (resolver) healthSettings = configuredHealth(env);
 } catch (error) {
-  if (!(error instanceof ConnectionConfigError)) throw error;
+  if (!(error instanceof ConnectionConfigError) && !(error instanceof HealthConfigError)) throw error;
   console.error(`[sql-browser] refusing to start: ${error.message}`);
   process.exit(1);
 }
@@ -59,7 +64,9 @@ if (resolver) {
   });
   read = createReadActionHandler({ platform, database, resolveConnection: resolver.resolve });
   statement = createStatementHandler({ platform, database, resolveConnection: resolver.resolve });
-  sync = createSyncActionHandler({ platform, database, resolveConnection: resolver.resolve });
+  const { enabled, permission, limits } = healthSettings!;
+  const health = enabled ? { database: createHealthDatabase(limits), permission } : undefined;
+  sync = createSyncActionHandler({ platform, database, resolveConnection: resolver.resolve, health });
 }
 
 const worker = createWorker({

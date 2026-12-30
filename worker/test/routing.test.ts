@@ -185,9 +185,9 @@ describe("routing: the query explorer's pin runs no bash", () => {
     });
   }
 
-  test("describe: the same routes by name, the third answered without bash", () => {
+  test("describe: the same routes by name, the last answered without bash", () => {
     const { worker } = setup({ queryExplorer: true });
-    expect(worker.routes.map((route) => route.name)).toEqual(["sync-action", "read-action", "run-statement", "execute"]);
+    expect(worker.routes.map((route) => route.name)).toEqual(["sync-action", "health", "read-action", "run-statement", "execute"]);
   });
 });
 
@@ -235,6 +235,6 @@ describe("describe", () => {
     expect(manifest).toMatchObject({ name: "postgres-db", slug: "postgres-db", version: "1.2.3", command_types: ["scope", "service", "action"], agent: { selector: { package: "postgres-db" }, sources: ["service", "telemetry"] } });
     // As the bridge's, it registers no channel of its own: the service's tofu module manages it.
     expect(manifest.components).toEqual([]);
-    expect(worker.routes.map((route) => route.name)).toEqual(["sync-action", "read-action", "run-statement", "execute"]);
+    expect(worker.routes.map((route) => route.name)).toEqual(["sync-action", "health", "read-action", "run-statement", "execute"]);
   });
 });

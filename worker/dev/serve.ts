@@ -33,8 +33,8 @@
  *   status, parameters, specification, link, service, user);
  * - approvals: every action is created `pending` and delivered at once (no `pending_create`).
  *
- * Sync actions (a specification with `annotations.execution: "sync"`: the two reads, both with
- * `persist_result: false`) are created `pending` with no notification. `POST …/execute` with
+ * Sync actions (a specification with `annotations.execution: "sync"`: the two reads and the health check,
+ * all with `persist_result: false`) are created `pending` with no notification. `POST …/execute` with
  * `{ execution_input }` by the creator reserves the action for that execution, storing
  * `results: { execution_input, execution_expires_at }` and leaving it `pending`; it delivers the action's
  * identifiers to the worker synchronously (never its parameters nor the execution input), and answers
@@ -50,6 +50,7 @@ import Ajv, { type ValidateFunction } from "ajv";
 import { type Spawn, startPluginProcess } from "@nullplatform/plugin/testing";
 import { randomUUID } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
+import { DEFAULT_HEALTH_PERMISSION, PERMISSION_HEALTH } from "../src/healthSettings";
 import { isSyncSpecification, syncTimeoutMs } from "../src/protocol";
 import { join } from "node:path";
 import { actionsDir, DEV_DATABASE_URL, devDatabaseUrl, root } from "./database-url";
@@ -74,7 +75,7 @@ const applicationNrn = (id: string) => `${NAMESPACE_NRN}:application=${id}`;
 const USER_ID = "7";
 /** The service the links belong to: the id the plugin harness puts in its context (apps/harness, `SERVICE_ID` of the plugin's demo). */
 const SERVICE_ID = "svc-shop-db";
-/** The links' specification (`database-user` of postgres-db), which holds the three actions. */
+/** The links' specification (`database-user` of postgres-db), which holds the four actions. */
 const LINK_SPECIFICATION_ID = "5a872c9a-9a16-4a6d-a000-d0e7404a15aa";
 
 /** `access`: whether the user reads the application and may create actions on its links. */
@@ -88,6 +89,8 @@ const GRANTS: Record<string, string[]> = {
   "service:link:read": [applicationNrn("42")],
   // run-statement asks for both; only checkout-db's application lets the user write.
   "service:link:write": [applicationNrn("42")],
+  // The health check's, under the name the worker is given.
+  [process.env[PERMISSION_HEALTH] ?? DEFAULT_HEALTH_PERMISSION]: [applicationNrn("42")],
 };
 
 interface Link {
@@ -151,6 +154,7 @@ const SPEC_IDS: Record<string, string> = {
   "describe-database": "9d1c5e60-0000-4000-8000-00000000d001",
   "run-query": "9d1c5e60-0000-4000-8000-00000000d002",
   "run-statement": "9d1c5e60-0000-4000-8000-00000000d003",
+  "describe-health": "9d1c5e60-0000-4000-8000-00000000d004",
 };
 const SPECIFICATIONS: ActionSpecification[] = readdirSync(actionsDir)
   .filter((file) => file.endsWith(".json.tpl"))
@@ -491,6 +495,9 @@ async function route(worker: Awaited<ReturnType<typeof startPluginProcess>>, req
     readableLink(request, linkId);
     return Response.json(actionOf(linkId, decodeURIComponent(match[2]!)));
   }
+
+  // Approvals are not modeled: no rule covers anything, and no request was ever filed.
+  if (is("GET", /^\/approval(\/action)?$/)) return Response.json({ paging: { offset: 0, limit: 30 }, results: [] });
 
   // ---- asked by the worker ----
   if (is("POST", /^\/token$/)) {

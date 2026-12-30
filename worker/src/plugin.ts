@@ -1,25 +1,27 @@
 /**
- * The image's worker: one plugin, four routes, tried in order.
+ * The image's worker: one plugin, five routes, tried in order.
  *
  *   1. sync-action: every `service:action:execute` delivery, the synchronous execution of a read
  *      (syncAction.ts), answered on stdout in the same call, sealed to the reply key the execute call
  *      stored on the action, which its PATCHes only move; never another route, whatever its slug.
- *   2. read-action: `describe-database` and `run-query` (readAction.ts) when their specification is
+ *   2. health: any other notification of `describe-health`, answered `ignored` without a request: the health
+ *      check is synchronous only, and its slug never reaches bash.
+ *   3. read-action: `describe-database` and `run-query` (readAction.ts) when their specification is
  *      not sync, its result sealed to the browser tab that asked for it.
- *   3. run-statement: the link's `run-statement` action (statement.ts), every write, run and reported
+ *   4. run-statement: the link's `run-statement` action (statement.ts), every write, run and reported
  *      on the action once service-api (and any approval configured for it) let it through.
- *   4. execute: everything else (the postgres-db service's own service and link actions, and any
+ *   5. execute: everything else (the postgres-db service's own service and link actions, and any
  *      command this worker does not know).
  *
- * The first matches by its action alone and the next two by `specification.slug` alone, whether or
+ * The first matches by its action alone and the next three by `specification.slug` alone, whether or
  * not this worker runs the query explorer: a worker without a connection resolver answers them with
  * `leaveSyncAlone` and `leaveAlone`, and a notification without a valid action id or link is
- * answered `ignored` by the route's handler, so none of the three ever reaches bash. Each pin runs
+ * answered `ignored` by the route's handler, so none of the four ever reaches bash. Each pin runs
  * only its own commands:
  *
- *   - the service's pin (no resolver) runs the bash entrypoint for the third route, as worker-bridge
+ *   - the service's pin (no resolver) runs the bash entrypoint for the last route, as worker-bridge
  *     does (bridge.ts);
- *   - the query explorer's pin (a resolver) runs no bash at all: the third route answers `ignored`
+ *   - the query explorer's pin (a resolver) runs no bash at all: the last route answers `ignored`
  *     (`leaveToServiceRoute`), whatever its channel delivers.
  *
  * Bash knows nothing of the query explorer.
@@ -27,7 +29,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { definePlugin, execute, type Plugin, type Route } from "@nullplatform/plugin";
 import { type BridgeConfig, type Mirror, type Spawn, runEntrypoint } from "./bridge";
-import { type ReadActionHandler, type ReadOutcome, isReadActionPayload } from "./readAction";
+import { HEALTH_ACTION } from "./protocol";
+import { type ReadActionHandler, type ReadOutcome, isReadActionPayload, record } from "./readAction";
 import { type StatementHandler, isStatementPayload } from "./statement";
 import { type SyncAnswer, type SyncActionHandler, isSyncPayload } from "./syncAction";
 
@@ -73,7 +76,7 @@ export const leaveSyncAlone = async (): Promise<SyncAnswer> => ({ error: { code:
 export const QUERY_EXPLORER_ONLY = "SQL_BROWSER_ONLY";
 
 /**
- * The third route of a worker that runs the query explorer: no request and no bash. The command
+ * The last route of a worker that runs the query explorer: no request and no bash. The command
  * stays as it is for the service's pin, which runs it.
  */
 export function leaveToServiceRoute(): Route {
@@ -96,7 +99,26 @@ export function syncActionRoute(handler: SyncActionHandler): Route {
     match: (payload) => isSyncPayload(payload),
     // The answer itself. It travels as text on stdout, so a refusal's `error` is the answer's, never a
     // failed command: the agent delivers both the same way, and service-api reads which one it is.
-    handler: async (payload) => ({ stdout: JSON.stringify(await handler(payload)) }),
+    handler: async (payload, context) => ({ stdout: JSON.stringify(await handler(payload, { signal: context?.signal })) }),
+  };
+}
+
+/**
+ * A notification of `describe-health` that is not an execution: its specification is not a sync one, or a
+ * channel delivers more than it should. Nothing runs, and the action stays as it is.
+ */
+export function healthRoute(): Route {
+  return {
+    name: "health",
+    match: (payload) => record(payload.specification)?.slug === HEALTH_ACTION,
+    handler: async (payload) => ({
+      stdout: JSON.stringify({
+        action_id: typeof payload.id === "string" ? payload.id : "",
+        status: "ignored",
+        code: "ACTION_IS_SYNC",
+        message: `${HEALTH_ACTION} runs only through its execute call`,
+      }),
+    }),
   };
 }
 
@@ -133,7 +155,7 @@ export function createWorker(options: WorkerOptions): Plugin {
   const plugin = definePlugin({
     package: options.package,
     agent,
-    routes: [syncActionRoute(options.sync), readActionRoute(options.read), statementRoute(options.statement), options.queryExplorer ? leaveToServiceRoute() : bridgeRoute(options.bridge)],
+    routes: [syncActionRoute(options.sync), healthRoute(), readActionRoute(options.read), statementRoute(options.statement), options.queryExplorer ? leaveToServiceRoute() : bridgeRoute(options.bridge)],
     // The bridge's manifest fields, which the SDK's describe has no place for (no route declares a
     // channel, and its Capabilities always answer `action`): printed beside it, as the bridge does.
     tooling: { command_types: options.commandTypes, agent },
